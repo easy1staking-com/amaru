@@ -46,6 +46,10 @@ use crate::{
 ///
 /// Prefer [`crate::NodeBuilder`] for embedding; this struct remains the full explicit surface
 /// used by the CLI, tests, and advanced callers.
+/// An embedder's predicate over a transaction received from a remote peer: `true` admits it. It runs on
+/// the mempool's insertion path, so it must be pure and fast (no I/O, no blocking).
+pub type MempoolFilter = Arc<dyn Fn(amaru_kernel::TransactionRef<'_>) -> bool + Send + Sync>;
+
 pub struct Config {
     pub ledger_config: LedgerConfig,
     pub chain_store: StoreType<Arc<dyn ChainStore>>,
@@ -99,6 +103,11 @@ pub struct Config {
 
     /// Optional embedder observers (adopted blocks, full stake summaries).
     pub observers: amaru_ledger::LedgerObservers,
+
+    /// Optional embedder filter over transactions received from remote peers (`true` admits).
+    /// A refused transaction is answered `TxRejectReason::Filtered` and never stored nor relayed.
+    /// Local submissions are never filtered.
+    pub mempool_filter: Option<MempoolFilter>,
 
     /// Metrics sink. When `None`, [`build_and_run_node`](crate::build_and_run_node) uses
     /// [`Meter::default`] (no OpenTelemetry export, no local observer).
@@ -187,6 +196,7 @@ impl Default for Config {
             share_request_interval: SHARE_REQUEST_INTERVAL,
             peer_sharing: true,
             observers: amaru_ledger::LedgerObservers::default(),
+            mempool_filter: None,
             meter: None,
             realign_chain_store: true,
             forging_credentials: None,

@@ -75,7 +75,7 @@ pub use stages::{
         ComponentFailure, NodeRunning, NodeStartError, ShutdownError, ShutdownReport, StoreOpenOperation,
         build_and_run_node, build_node, make_state,
     },
-    config::{Config, LedgerConfig, MaxExtraLedgerSnapshots, StoreType},
+    config::{Config, LedgerConfig, MaxExtraLedgerSnapshots, MempoolFilter, StoreType},
 };
 pub use system_metrics::{BuildIdentity, track_system_metrics};
 pub use telemetry::{LogFormat, Telemetry, TelemetryOptions};

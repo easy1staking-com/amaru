@@ -565,7 +565,11 @@ fn register_resources(
     let connections =
         Arc::new(TokioConnections::with_bind_outbound_to_listen_port(65535, config.bind_outbound_to_listen_port));
     stage_graph.resources().put::<ConnectionsResource>(connections.clone());
-    let mempool = Arc::new(InMemoryMempool::<WithOriginalBytes<Transaction>, VolatileFragment>::new(mempool_config));
+    let mut mempool = InMemoryMempool::<WithOriginalBytes<Transaction>, VolatileFragment>::new(mempool_config);
+    if let Some(filter) = config.mempool_filter.clone() {
+        mempool = mempool.with_filter(Arc::new(move |tx: &WithOriginalBytes<Transaction>| filter(tx.tx_ref())));
+    }
+    let mempool = Arc::new(mempool);
     mempool.set_tip(ledger_tip);
     stage_graph.resources().put::<ResourceMempool<Transaction, VolatileFragment>>(mempool.clone());
 

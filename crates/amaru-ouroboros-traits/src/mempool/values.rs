@@ -94,6 +94,10 @@ pub enum TxRejectReason {
     MempoolFull,
     #[error("Transaction is a duplicate")]
     Duplicate,
+    /// Refused by the embedder's mempool filter (see `InMemoryMempool::with_filter`). Only transactions
+    /// received from a remote peer are filtered. Not a validation failure: never a mark against the peer.
+    #[error("Transaction refused by the mempool filter")]
+    Filtered,
     #[error(transparent)]
     Invalid(#[from] TransactionValidationError),
 }

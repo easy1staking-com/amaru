@@ -64,7 +64,7 @@ pub(super) async fn record_insert(
                     let validation_error = err.to_string();
                     info!(mempool::transaction::REJECTED, id = tx_id, reason = reason_label, validation_error);
                 }
-                TxRejectReason::Duplicate | TxRejectReason::MempoolFull => {
+                TxRejectReason::Duplicate | TxRejectReason::MempoolFull | TxRejectReason::Filtered => {
                     info!(mempool::transaction::REJECTED, id = tx_id, reason = reason_label);
                 }
             }
@@ -177,6 +177,7 @@ fn reject_reason_label(reason: &TxRejectReason) -> String {
         TxRejectReason::Invalid(_) => "invalid",
         TxRejectReason::Duplicate => "duplicate",
         TxRejectReason::MempoolFull => "mempool_full",
+        TxRejectReason::Filtered => "filtered",
     }
     .to_string()
 }
@@ -188,6 +189,7 @@ fn insertion_result_metric(result: &TxInsertResult) -> TxInsertionResult {
             TxRejectReason::Invalid(_) => TxInsertionResult::RejectedInvalid,
             TxRejectReason::Duplicate => TxInsertionResult::RejectedDuplicate,
             TxRejectReason::MempoolFull => TxInsertionResult::RejectedFull,
+            TxRejectReason::Filtered => TxInsertionResult::RejectedFiltered,
         },
     }
 }

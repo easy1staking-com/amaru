@@ -77,6 +77,8 @@ async fn submit_tx(State(mempool): State<MempoolServices>, headers: HeaderMap, b
             match reason {
                 TxRejectReason::MempoolFull => StatusCode::SERVICE_UNAVAILABLE,
                 TxRejectReason::Duplicate => StatusCode::CONFLICT,
+                // Local submissions are never filtered; kept for exhaustiveness.
+                TxRejectReason::Filtered => StatusCode::FORBIDDEN,
                 TxRejectReason::Invalid(_) => StatusCode::BAD_REQUEST,
             },
             reason.to_string(),

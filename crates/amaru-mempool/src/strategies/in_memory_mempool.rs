@@ -53,10 +53,16 @@ pub enum MempoolEvent<Tx, State = ()> {
 /// It stores transactions in memory, indexed by their TransactionId and by a sequence number assigned
 /// at insertion time.
 ///
+/// An embedder's predicate over a transaction received from a remote peer: `true` admits it.
+///
+/// It runs on every remote insertion, so it must be pure and fast (no I/O, no blocking).
+pub type TxFilter<Tx> = Arc<dyn Fn(&Tx) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct InMemoryMempool<Tx, State = ()> {
     config: MempoolConfig,
     inner: Arc<parking_lot::RwLock<InMemoryMempoolInner<Tx, State>>>,
+    filter: Option<TxFilter<Tx>>,
 }
 
 impl<Tx: 'static> Default for InMemoryMempool<Tx, ()> {
@@ -68,7 +74,19 @@ impl<Tx: 'static> Default for InMemoryMempool<Tx, ()> {
 impl<Tx, State> InMemoryMempool<Tx, State> {
     /// Create an empty mempool with the supplied capacity configuration.
     pub fn new(config: MempoolConfig) -> Self {
-        InMemoryMempool { config, inner: Arc::new(parking_lot::RwLock::new(InMemoryMempoolInner::default())) }
+        InMemoryMempool {
+            config,
+            inner: Arc::new(parking_lot::RwLock::new(InMemoryMempoolInner::default())),
+            filter: None,
+        }
+    }
+
+    /// Refuse, with [`TxRejectReason::Filtered`], every transaction from a remote peer that `filter` does not
+    /// admit. Local submissions are never filtered. A refused transaction is not stored, so it is never
+    /// announced to downstream peers.
+    pub fn with_filter(mut self, filter: TxFilter<Tx>) -> Self {
+        self.filter = Some(filter);
+        self
     }
 }
 
@@ -220,6 +238,11 @@ where
 {
     fn insert(&self, tx: Tx, state: State, tx_origin: TxOrigin) -> TxInsertResult {
         let tx_id = tx.tx_id();
+        if let (TxOrigin::Remote(_), Some(filter)) = (&tx_origin, &self.filter)
+            && !filter(&tx)
+        {
+            return TxInsertResult::rejected(tx_id, TxRejectReason::Filtered);
+        }
         let mut inner = self.inner.write();
         let res = inner.insert(&self.config, tx, state, tx_origin);
         match res {
@@ -291,6 +314,46 @@ mod tests {
         assert_eq!(mempool.slice(seq_nb, 100), vec![(tx_id, 5, seq_nb)]);
         assert_eq!(mempool.last(), seq_nb);
         Ok(())
+    }
+
+    #[test]
+    fn a_remote_transaction_refused_by_the_filter_is_not_stored_nor_announced() {
+        let mempool = InMemoryMempool::<Tx, ()>::new(MempoolConfig::default())
+            .with_filter(Arc::new(|tx: &Tx| tx.0 != "competitor"));
+        let (_, mut changes) = mempool.subscribe();
+        let tx = Tx::from_str("competitor").unwrap();
+        let tx_id = tx.tx_id();
+
+        let result = mempool.insert(tx, (), TxOrigin::Remote(Peer::for_test(3005)));
+
+        assert_eq!(result, TxInsertResult::rejected(tx_id, TxRejectReason::Filtered));
+        assert!(mempool.read().get(slice::from_ref(&tx_id)).is_empty());
+        assert_eq!(mempool.last(), MempoolSeqNo(0));
+        assert_eq!(mempool.state().tx_count, 0);
+        assert!(changes.try_recv().is_err(), "a refused transaction must not be announced");
+    }
+
+    #[test]
+    fn a_local_transaction_is_never_filtered() {
+        let mempool = InMemoryMempool::<Tx, ()>::new(MempoolConfig::default()).with_filter(Arc::new(|_: &Tx| false));
+        let tx = Tx::from_str("competitor").unwrap();
+
+        assert!(matches!(mempool.insert(tx, (), TxOrigin::Local), TxInsertResult::Accepted { .. }));
+        assert_eq!(mempool.state().tx_count, 1);
+    }
+
+    #[test]
+    fn a_filter_admitting_everything_changes_nothing() {
+        let filtered = InMemoryMempool::<Tx, ()>::new(MempoolConfig::default()).with_filter(Arc::new(|_: &Tx| true));
+        let plain = InMemoryMempool::<Tx, ()>::new(MempoolConfig::default());
+        for name in ["a", "b", "a"] {
+            let origin = TxOrigin::Remote(Peer::for_test(3005));
+            assert_eq!(
+                filtered.insert(Tx::from_str(name).unwrap(), (), origin.clone()),
+                plain.insert(Tx::from_str(name).unwrap(), (), origin)
+            );
+        }
+        assert_eq!(filtered.state(), plain.state());
     }
 
     #[test]

@@ -851,6 +851,9 @@ fn log_insert_result(result: &TxInsertResult) {
         TxInsertResult::Rejected { tx_id, reason: TxRejectReason::Duplicate } => {
             debug!(protocols::tx_submission::responder::RECEIVED_TX, id = tx_id, outcome = "duplicate");
         }
+        TxInsertResult::Rejected { tx_id, reason: TxRejectReason::Filtered } => {
+            debug!(protocols::tx_submission::responder::RECEIVED_TX, id = tx_id, outcome = "filtered");
+        }
     }
 }
 

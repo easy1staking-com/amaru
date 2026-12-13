@@ -45,6 +45,7 @@ pub enum TxInsertionResult {
     RejectedInvalid,
     RejectedDuplicate,
     RejectedFull,
+    RejectedFiltered,
 }
 
 impl TxInsertionResult {
@@ -54,6 +55,7 @@ impl TxInsertionResult {
             TxInsertionResult::RejectedInvalid => "rejected_invalid",
             TxInsertionResult::RejectedDuplicate => "rejected_duplicate",
             TxInsertionResult::RejectedFull => "rejected_full",
+            TxInsertionResult::RejectedFiltered => "rejected_filtered",
         }
     }
 }

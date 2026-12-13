@@ -34,7 +34,7 @@ use crate::{
     peer_snapshot::load_embedded_peer_snapshot,
     stages::{
         build_node::{NodeRunning, NodeStartError, build_and_run_node},
-        config::{Config, LedgerConfig, MaxExtraLedgerSnapshots, StoreType},
+        config::{Config, LedgerConfig, MaxExtraLedgerSnapshots, MempoolFilter, StoreType},
     },
 };
 
@@ -63,6 +63,7 @@ pub struct NodeBuilder {
     era_history: Option<EraHistory>,
     global_parameters: Option<GlobalParameters>,
     observers: LedgerObservers,
+    mempool_filter: Option<MempoolFilter>,
     meter: Option<Arc<Meter>>,
 }
 
@@ -89,6 +90,7 @@ impl NodeBuilder {
             era_history: network.as_era_history().cloned(),
             global_parameters: network.as_global_parameters().cloned(),
             observers: LedgerObservers::default(),
+            mempool_filter: None,
             meter: None,
         })
     }
@@ -180,6 +182,13 @@ impl NodeBuilder {
         self
     }
 
+    /// Filter transactions received from remote peers before they enter the mempool (`true` admits).
+    /// See [`Config::mempool_filter`].
+    pub fn mempool_filter(mut self, filter: MempoolFilter) -> Self {
+        self.mempool_filter = Some(filter);
+        self
+    }
+
     /// Metrics sink (OpenTelemetry / local observer). Defaults to an empty [`Meter`].
     pub fn meter(mut self, meter: Arc<Meter>) -> Self {
         self.meter = Some(meter);
@@ -234,6 +243,7 @@ impl NodeBuilder {
             migrate_chain_db: self.migrate_chain_db,
             submit_api_address: self.submit_api_address,
             observers: self.observers,
+            mempool_filter: self.mempool_filter,
             meter: self.meter,
             ..Config::default()
         };

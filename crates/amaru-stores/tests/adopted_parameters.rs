@@ -51,3 +51,56 @@ fn the_boundary_block_exports_the_new_epochs_parameters() {
     let after = seen[1].1.as_ref().expect("the boundary block exports parameters");
     assert_eq!(Some(after), state.protocol_parameters_for(epoch + 1), "the new epoch's, from the boundary block");
 }
+
+/// amaru-bot fork: every adopted block reports the watched accounts' reward balances as the next block's validation
+/// resolves them; an unregistered watched credential is absent, and nothing is reported when nothing is watched.
+#[test]
+fn adopted_blocks_report_the_watched_reward_balances() {
+    use amaru_kernel::{Credential, Hash, Lovelace};
+    use amaru_ledger::store::{Store, columns::accounts};
+    use std::collections::BTreeMap;
+
+    use crate::{MockStore, make_state_in_epoch_with_snapshots_and_store};
+
+    let first_slot = 69_200_000; // inside epoch 163
+    let epoch = epoch_of(first_slot);
+    let registered = Credential::ScriptHash(Hash::new([7u8; 28]));
+    let unregistered = Credential::ScriptHash(Hash::new([8u8; 28]));
+    let store = MockStore::new();
+    store
+        .db
+        .save_bootstrap_accounts(std::iter::once((
+            registered,
+            accounts::Row { pool: None, deposit: 2_000_000, drep: None, rewards: 7_000_000 },
+        )))
+        .expect("seeding the account succeeds");
+    let (mut state, _) = make_state_in_epoch_with_snapshots_and_store(epoch, &[epoch - 2, epoch - 1], store);
+    let seen: Arc<Mutex<Vec<Option<BTreeMap<Credential, Lovelace>>>>> = Arc::default();
+    let sink = seen.clone();
+    state.set_observers(
+        LedgerObservers::new()
+            .on_block(move |event| {
+                if let LedgerBlockEvent::Adopted(b) = event {
+                    sink.lock().unwrap().push(b.reward_balances.cloned());
+                }
+            })
+            .watch_reward_accounts([registered, unregistered]),
+    );
+    forward_to(&mut state, point(first_slot));
+    roll_forward(&mut state, &empty_block_at(first_slot + 1));
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen, vec![Some(BTreeMap::from([(registered, 7_000_000)]))], "the registered one, at its balance");
+
+    // Nothing watched: nothing reported.
+    let (mut state, _) = make_state_in_epoch_with_snapshots(epoch, &[epoch - 2, epoch - 1]);
+    let seen: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let sink = seen.clone();
+    state.set_observers(LedgerObservers::new().on_block(move |event| {
+        if let LedgerBlockEvent::Adopted(b) = event {
+            sink.lock().unwrap().push(b.reward_balances.is_some());
+        }
+    }));
+    forward_to(&mut state, point(first_slot));
+    roll_forward(&mut state, &empty_block_at(first_slot + 1));
+    assert_eq!(*seen.lock().unwrap(), vec![false]);
+}

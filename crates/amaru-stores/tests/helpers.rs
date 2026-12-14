@@ -328,6 +328,11 @@ impl ReadStore for MockStore {
         Ok(Pots::default())
     }
 
+    /// amaru-bot fork: the stable accounts, read from the store (watched reward balances).
+    fn account(&self, credential: &amaru_kernel::Credential) -> amaru_ledger::store::Result<Option<accounts::Row>> {
+        self.db.account(credential)
+    }
+
     #[expect(clippy::unwrap_used)]
     fn epoch_transition_progress(&self) -> amaru_ledger::store::Result<Option<EpochTransitionProgress>> {
         if self.fail_transition_progress {

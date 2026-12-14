@@ -15,7 +15,7 @@
 use std::{
     borrow::Cow,
     cmp::max,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     mem,
     sync::{
         Arc,
@@ -26,7 +26,8 @@ use std::{
 };
 
 use amaru_kernel::{
-    Block, Epoch, EraHistory, EraHistoryError, GlobalParameters, Hash, Hasher, IsHeader, NetworkName, Point, PoolId,
+    Block, Credential, Epoch, EraHistory, EraHistoryError, GlobalParameters, Hash, Hasher, IsHeader, Lovelace,
+    NetworkName, Point, PoolId,
     ProtocolParameters, ProtocolVersionTooOld, Slot, Transaction, TransactionId, TransactionPointer, protocol_version,
     size::SCRIPT, utils::string::display_collection,
 };
@@ -877,11 +878,13 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
                     self.volatile.view_back().expect("roll_forward pushed a fragment before notifying observers");
                 debug_assert_eq!(anchored.point(), point);
                 let epoch = unsafe_slot_to_epoch(&self.era_history, point.slot_or_default());
+                let rewards = self.watched_reward_balances();
                 let adopted = crate::observers::AdoptedBlock::from_block(
                     epoch,
                     block,
                     &anchored.fragment,
                     Some(self.volatile.protocol_parameters()),
+                    rewards.as_ref(),
                 );
                 self.observers.notify_adopted(adopted);
             }
@@ -891,6 +894,22 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
 
             BlockValidation::Valid(metrics)
         })
+    }
+
+    /// amaru-bot fork: the reward balances at the tip of the accounts the observers watch, resolved as the next
+    /// block's validation resolves them; `None` when none is watched or the read fails (never a guess).
+    fn watched_reward_balances(&self) -> Option<BTreeMap<Credential, Lovelace>> {
+        if self.observers.reward_accounts.is_empty() {
+            return None;
+        }
+        let accounts = self.observers.reward_accounts.iter().map(Cow::Borrowed);
+        match crate::context::resolve_accounts(&self.volatile, &self.stable, accounts) {
+            Ok(found) => Some(found.into_iter().map(|(credential, account)| (credential, account.rewards)).collect()),
+            Err(e) => {
+                tracing::warn!(error = %e, "watched reward balances unavailable for this block");
+                None
+            }
+        }
     }
 
     /// Replaces the embedder observers (tests: a state built with [`State::new_with`] has none).
@@ -1059,6 +1078,9 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
         // Drop recovery without restoring — new tip is committed.
         drop(state_recovery);
         if self.observers.wants_block_events() {
+            // The balances are the new tip's: only the last re-adopted block (the tip) carries them.
+            let rewards = self.watched_reward_balances();
+            let tip = deferred_blocks.last().map(|block| block.point());
             for block in &deferred_blocks {
                 #[expect(clippy::expect_used)]
                 let anchored = self
@@ -1070,8 +1092,14 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
                 // The parameters of the block's own epoch (a fork switch can re-cross a boundary); none when the
                 // volatile state no longer reaches that epoch: never a guess.
                 let protocol_parameters = self.volatile.protocol_parameters_for(epoch);
-                let adopted =
-                    crate::observers::AdoptedBlock::from_block(epoch, block, &anchored.fragment, protocol_parameters);
+                let balances = if Some(block.point()) == tip { rewards.as_ref() } else { None };
+                let adopted = crate::observers::AdoptedBlock::from_block(
+                    epoch,
+                    block,
+                    &anchored.fragment,
+                    protocol_parameters,
+                    balances,
+                );
                 self.observers.notify_adopted(adopted);
             }
         }

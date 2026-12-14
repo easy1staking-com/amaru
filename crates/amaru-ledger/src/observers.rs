@@ -39,9 +39,12 @@
 //!   [`crate::summary::PoolState`], [`crate::summary::governance::DRepState`])
 //!   do — clone only what you need.
 
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
-use amaru_kernel::{Block, Epoch, IsHeader, Point, ProtocolParameters, TransactionRef};
+use amaru_kernel::{Block, Credential, Epoch, IsHeader, Lovelace, Point, ProtocolParameters, TransactionRef};
 
 /// UTxO delta carried by a tip block event (produced + consumed).
 pub use crate::state::volatile::UtxoDiff;
@@ -70,6 +73,13 @@ pub struct AdoptedBlock<'a> {
     /// name them for certain (a fork switch's re-adopted block whose epoch the volatile state no longer reaches): no
     /// guess is exported.
     pub protocol_parameters: Option<&'a ProtocolParameters>,
+    /// amaru-bot fork: the withdrawable reward balance after this block of every account the embedder watches
+    /// ([`LedgerObservers::watch_reward_accounts`]), resolved exactly as the next block's validation resolves it
+    /// (the stable store's balance with the volatile withdrawals and the pending epoch-boundary credit folded in), so
+    /// a withdrawal built on it claims exactly the balance. A watched credential with no registered account is
+    /// absent. `None` when nothing is watched, or when the ledger cannot name the balances for certain (the read
+    /// failed, or a fork switch's re-adopted block below the new tip): no guess is exported.
+    pub reward_balances: Option<&'a BTreeMap<Credential, Lovelace>>,
 }
 
 impl<'a> AdoptedBlock<'a> {
@@ -78,10 +88,11 @@ impl<'a> AdoptedBlock<'a> {
         block: &'a Block,
         fragment: &'a VolatileFragment,
         protocol_parameters: Option<&'a ProtocolParameters>,
+        reward_balances: Option<&'a BTreeMap<Credential, Lovelace>>,
     ) -> Self {
         let block_height = block.header.block_height().into_u64();
         let point = block.point();
-        Self { point, epoch, block_height, block, utxo: &fragment.utxo, protocol_parameters }
+        Self { point, epoch, block_height, block, utxo: &fragment.utxo, protocol_parameters, reward_balances }
     }
 
     /// Transactions in block order (bodies, witnesses, validity, aux data) — all borrowed.
@@ -152,6 +163,9 @@ pub struct LedgerObservers {
     pub on_block: Option<Arc<dyn Fn(LedgerBlockEvent<'_>) + Send + Sync>>,
     /// Invoked when a full stake summary is computed, before only the slim distribution is kept.
     pub on_ledger_snapshot: Option<Arc<dyn Fn(&LedgerStateSnapshot) + Send + Sync>>,
+    /// amaru-bot fork: the accounts whose reward balance every adopted block reports
+    /// ([`AdoptedBlock::reward_balances`]).
+    pub reward_accounts: Arc<BTreeSet<Credential>>,
 }
 
 impl LedgerObservers {
@@ -174,6 +188,13 @@ impl LedgerObservers {
                 handler(block);
             }
         }));
+        self
+    }
+
+    /// amaru-bot fork: report the reward balance of these accounts with every adopted block
+    /// ([`AdoptedBlock::reward_balances`]). A handful of account reads per block.
+    pub fn watch_reward_accounts(mut self, accounts: impl IntoIterator<Item = Credential>) -> Self {
+        self.reward_accounts = Arc::new(accounts.into_iter().collect());
         self
     }
 

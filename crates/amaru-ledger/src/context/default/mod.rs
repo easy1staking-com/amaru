@@ -16,4 +16,5 @@ mod preparation;
 mod validation;
 
 pub use preparation::DefaultPreparationContext;
+pub(crate) use preparation::resolve_accounts;
 pub use validation::DefaultValidationContext;

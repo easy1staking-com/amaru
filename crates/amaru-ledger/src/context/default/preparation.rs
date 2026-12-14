@@ -269,7 +269,7 @@ fn resolve_pools(
 /// Structural fields resolve `volatile -> stable` (a `Gone` tombstone skips the stale stable
 /// entry); the reward balance folds in the overlay credit and volatile withdrawals via
 /// [`VolatileDB::resolve_reward_balance`].
-fn resolve_accounts<'block, 'volatile>(
+pub(crate) fn resolve_accounts<'block, 'volatile>(
     volatile: &'volatile impl VolatileState<Account<'volatile> = <VolatileDB as VolatileState>::Account<'volatile>>,
     db: &impl ReadStore,
     mut keys: impl Iterator<Item = Cow<'block, Credential>>,

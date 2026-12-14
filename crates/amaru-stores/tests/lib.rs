@@ -14,6 +14,7 @@
 
 mod adopted_parameters;
 mod bootstrap_dormant_epochs;
+mod reward_balances;
 mod rollback;
 mod stake_summary;
 mod switch_to_fork;

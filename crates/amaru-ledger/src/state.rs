@@ -126,6 +126,10 @@ where
 
     /// A local debounced tip emitter avoid flooding logs with tip updates during sync
     tip_update_emitter: TipUpdateEmitter,
+
+    /// amaru-bot fork (tests): rewards credited on top of the next computed ones ([`State::credit_rewards`]).
+    #[cfg(feature = "test-utils")]
+    reward_credits: BTreeMap<Credential, Lovelace>,
 }
 
 impl<S: Store, HS: HistoricalStores> State<S, HS> {
@@ -272,6 +276,9 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
             background_computations_cancelled: Arc::new(AtomicBool::new(false)),
 
             tip_update_emitter: TipUpdateEmitter::default(),
+
+            #[cfg(feature = "test-utils")]
+            reward_credits: BTreeMap::new(),
         }
     }
 
@@ -459,7 +466,12 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
             {
                 let (stake_distribution, rewards) =
                     handle.join().map_err(|_| StateError::BackgroundTaskFailed { task: "rewards".to_string() })??;
-                (Arc::new(stake_distribution), Some(Rewards::<Computed>::from(rewards)))
+                let rewards = Rewards::<Computed>::from(rewards);
+                // Only a fresh computation takes the test credits: a re-transition after a fork switch consumes
+                // the overlay's rewards, which already hold them.
+                #[cfg(feature = "test-utils")]
+                let rewards = rewards.with_credits(&self.reward_credits);
+                (Arc::new(stake_distribution), Some(rewards))
             } else {
                 (
                     // The stake distribution is cached in the volatile db in case of rollbacks. It
@@ -910,6 +922,13 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
                 None
             }
         }
+    }
+
+    /// Rewards credited on top of every later rewards computation, as if it had found them (tests: the mock
+    /// snapshots pay no account).
+    #[cfg(feature = "test-utils")]
+    pub fn credit_rewards(&mut self, credits: BTreeMap<Credential, Lovelace>) {
+        self.reward_credits = credits;
     }
 
     /// Replaces the embedder observers (tests: a state built with [`State::new_with`] has none).

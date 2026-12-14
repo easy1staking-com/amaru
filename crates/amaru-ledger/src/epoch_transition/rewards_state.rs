@@ -194,6 +194,29 @@ impl Rewards<Computed> {
         }
     }
 
+    /// amaru-bot fork (tests): these rewards credited on top of the computed ones, as if the computation had found
+    /// them (the reserves and treasury deltas are left as they are).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn with_credits(self, credits: &std::collections::BTreeMap<Credential, Lovelace>) -> Self {
+        if credits.is_empty() {
+            return self;
+        }
+        let mut accounts: std::collections::BTreeMap<Credential, AccountState> =
+            self.accounts.iter().map(|(credential, state)| (*credential, state.clone())).collect();
+        let mut total_rewards = self.total_rewards;
+        for (credential, amount) in credits {
+            accounts.entry(*credential).or_default().rewards += amount;
+            total_rewards += amount;
+        }
+        Self::new(
+            self.delta_reserves,
+            self.delta_treasury,
+            total_rewards,
+            SortedPairs::from(accounts),
+            (*self.pools_owners).clone(),
+        )
+    }
+
     // Resolve all accounts that have received rewards but aren't payable because they no longer
     // exist or have never existed. This can happen because of two reasons:
     //

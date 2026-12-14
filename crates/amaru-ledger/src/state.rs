@@ -877,7 +877,12 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
                     self.volatile.view_back().expect("roll_forward pushed a fragment before notifying observers");
                 debug_assert_eq!(anchored.point(), point);
                 let epoch = unsafe_slot_to_epoch(&self.era_history, point.slot_or_default());
-                let adopted = crate::observers::AdoptedBlock::from_block(epoch, block, &anchored.fragment);
+                let adopted = crate::observers::AdoptedBlock::from_block(
+                    epoch,
+                    block,
+                    &anchored.fragment,
+                    self.volatile.protocol_parameters(),
+                );
                 self.observers.notify_adopted(adopted);
             }
 
@@ -1056,7 +1061,11 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
                     .find(|fragment| fragment.point() == block.point())
                     .expect("fork-switch adopt block must still be in the volatile window");
                 let epoch = unsafe_slot_to_epoch(&self.era_history, block.point().slot_or_default());
-                let adopted = crate::observers::AdoptedBlock::from_block(epoch, block, &anchored.fragment);
+                // The parameters of the block's own epoch (a fork switch can re-cross a boundary).
+                let protocol_parameters =
+                    self.volatile.protocol_parameters_for(epoch).unwrap_or_else(|| self.volatile.protocol_parameters());
+                let adopted =
+                    crate::observers::AdoptedBlock::from_block(epoch, block, &anchored.fragment, protocol_parameters);
                 self.observers.notify_adopted(adopted);
             }
         }

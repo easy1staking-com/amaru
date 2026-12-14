@@ -41,7 +41,7 @@
 
 use std::sync::Arc;
 
-use amaru_kernel::{Block, Epoch, IsHeader, Point, TransactionRef};
+use amaru_kernel::{Block, Epoch, IsHeader, Point, ProtocolParameters, TransactionRef};
 
 /// UTxO delta carried by a tip block event (produced + consumed).
 pub use crate::state::volatile::UtxoDiff;
@@ -64,13 +64,22 @@ pub struct AdoptedBlock<'a> {
     pub block: &'a Block,
     /// UTxO produced/consumed by this block.
     pub utxo: &'a UtxoDiff,
+    /// The protocol parameters in force for this block's epoch, as the volatile ledger state holds them after the
+    /// block (and any epoch transition it triggered) was applied: an embedder reads the new epoch's parameters from
+    /// its first block, without waiting for the stable store to cross the boundary.
+    pub protocol_parameters: &'a ProtocolParameters,
 }
 
 impl<'a> AdoptedBlock<'a> {
-    pub fn from_block(epoch: Epoch, block: &'a Block, fragment: &'a VolatileFragment) -> Self {
+    pub fn from_block(
+        epoch: Epoch,
+        block: &'a Block,
+        fragment: &'a VolatileFragment,
+        protocol_parameters: &'a ProtocolParameters,
+    ) -> Self {
         let block_height = block.header.block_height().into_u64();
         let point = block.point();
-        Self { point, epoch, block_height, block, utxo: &fragment.utxo }
+        Self { point, epoch, block_height, block, utxo: &fragment.utxo, protocol_parameters }
     }
 
     /// Transactions in block order (bodies, witnesses, validity, aux data) — all borrowed.

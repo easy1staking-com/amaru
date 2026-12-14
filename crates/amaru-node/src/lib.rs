@@ -57,6 +57,7 @@ pub use amaru_ledger::{
     AccountState, AdoptedBlock, DRepState, LedgerBlockEvent, LedgerObservers, LedgerStateSnapshot, PoolState,
     StakeDistribution, StakeSummary, UndoneBlock, UtxoDiff,
 };
+pub use amaru_consensus::performance::{PeerMix, PeerMixParseError};
 pub use amaru_metrics::{METRICS_METER_NAME, Meter};
 pub use amaru_observability::{FieldValue, TelemetryCaptureLayer, TelemetryRecord, subscribe_telemetry};
 pub use amaru_ouroboros_traits::{MempoolSeqNo, TransactionValidationError, TxInsertResult, TxOrigin, TxRejectReason};

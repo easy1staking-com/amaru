@@ -893,6 +893,12 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
         })
     }
 
+    /// Replaces the embedder observers (tests: a state built with [`State::new_with`] has none).
+    #[cfg(feature = "test-utils")]
+    pub fn set_observers(&mut self, observers: LedgerObservers) {
+        self.observers = observers;
+    }
+
     /// A function to roll forward a fragment supposedly produced from a block, while still
     /// performing other necessary ledger operations.
     #[cfg(feature = "test-utils")]

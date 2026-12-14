@@ -22,6 +22,7 @@ use std::{
     sync::Arc,
 };
 
+use amaru_consensus::performance::PeerMix;
 use amaru_kernel::{EraHistory, GlobalParameters, NetworkName};
 use amaru_ledger::LedgerObservers;
 use amaru_metrics::Meter;
@@ -55,6 +56,7 @@ pub struct NodeBuilder {
     load_embedded_peer_snapshot: bool,
     target_upstream_peers: Option<usize>,
     target_downstream_peers: Option<usize>,
+    peer_mix: Option<PeerMix>,
     listen_address: String,
     bind_outbound: bool,
     submit_api_address: Option<String>,
@@ -82,6 +84,7 @@ impl NodeBuilder {
             load_embedded_peer_snapshot: true,
             target_upstream_peers: None,
             target_downstream_peers: None,
+            peer_mix: None,
             listen_address: DEFAULT_PEERS_LISTEN_ON.to_string(),
             bind_outbound: true,
             submit_api_address: None,
@@ -134,6 +137,13 @@ impl NodeBuilder {
 
     pub fn target_downstream_peers(mut self, n: usize) -> Self {
         self.target_downstream_peers = Some(n);
+        self
+    }
+
+    /// How the upstream peer slots are shared between sources (the CLI's `--peers-mix`, e.g.
+    /// `"static!4@1m, shared~6, snapshot~5@1h, ledger~7@24h"`). Defaults to [`PeerMix::default`].
+    pub fn peer_mix(mut self, mix: PeerMix) -> Self {
+        self.peer_mix = Some(mix);
         self
     }
 
@@ -254,6 +264,9 @@ impl NodeBuilder {
         if let Some(n) = self.target_downstream_peers {
             config.target_downstream_peers = n;
         }
+        if let Some(mix) = self.peer_mix {
+            config.peer_mix = mix;
+        }
 
         Ok(config)
     }
@@ -291,5 +304,32 @@ pub fn path_is_populated(path: &Path) -> std::io::Result<bool> {
         Ok(mut entries) => Ok(entries.next().is_some()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod peer_mix_tests {
+    use super::*;
+
+    // The relays' production formula must parse and reach the Config unchanged (amaru-bot replaces them 1:1).
+    #[test]
+    fn peer_mix_reaches_the_config() {
+        let mix: PeerMix = "static!4@1m, shared~6, snapshot~5@1h, ledger~7@24h".parse().unwrap();
+        let config = NodeBuilder::new(NetworkName::Mainnet)
+            .unwrap()
+            .peer("127.0.0.1:3000")
+            .peer_mix(mix.clone())
+            .target_downstream_peers(50)
+            .build()
+            .unwrap();
+        assert_eq!(config.peer_mix.to_string(), mix.to_string());
+        assert_eq!(config.peer_mix.static_limit(), Some(4));
+        assert_eq!(config.target_downstream_peers, 50);
+    }
+
+    #[test]
+    fn default_peer_mix_is_left_alone() {
+        let config = NodeBuilder::new(NetworkName::Mainnet).unwrap().peer("127.0.0.1:3000").build().unwrap();
+        assert_eq!(config.peer_mix.to_string(), PeerMix::default().to_string());
     }
 }

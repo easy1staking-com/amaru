@@ -66,8 +66,10 @@ pub struct AdoptedBlock<'a> {
     pub utxo: &'a UtxoDiff,
     /// The protocol parameters in force for this block's epoch, as the volatile ledger state holds them after the
     /// block (and any epoch transition it triggered) was applied: an embedder reads the new epoch's parameters from
-    /// its first block, without waiting for the stable store to cross the boundary.
-    pub protocol_parameters: &'a ProtocolParameters,
+    /// its first block, without waiting for the stable store to cross the boundary. `None` when the ledger cannot
+    /// name them for certain (a fork switch's re-adopted block whose epoch the volatile state no longer reaches): no
+    /// guess is exported.
+    pub protocol_parameters: Option<&'a ProtocolParameters>,
 }
 
 impl<'a> AdoptedBlock<'a> {
@@ -75,7 +77,7 @@ impl<'a> AdoptedBlock<'a> {
         epoch: Epoch,
         block: &'a Block,
         fragment: &'a VolatileFragment,
-        protocol_parameters: &'a ProtocolParameters,
+        protocol_parameters: Option<&'a ProtocolParameters>,
     ) -> Self {
         let block_height = block.header.block_height().into_u64();
         let point = block.point();

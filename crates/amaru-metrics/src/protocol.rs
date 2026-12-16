@@ -110,6 +110,8 @@ pub struct TxIngressMetrics {
     pub early_delivered: u64,
     /// Early transactions the embedder's observer dropped (it was not keeping up).
     pub early_dropped: u64,
+    /// Offers of transactions the embedder's filter recently refused, acknowledged without fetching the body.
+    pub refused_offers_skipped: u64,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -246,6 +248,7 @@ impl MetricRecorder for TxIngressMetrics {
 impl MetricRecorder for TxIngressMetrics {
     fn record_to_meter(&self, meter: &Meter) {
         static EARLY_PEEKS: OnceLock<Counter<u64>> = OnceLock::new();
+        static REFUSED_OFFERS_SKIPPED: OnceLock<Counter<u64>> = OnceLock::new();
 
         let Some(meter) = meter.get() else {
             return;
@@ -259,11 +262,22 @@ impl MetricRecorder for TxIngressMetrics {
                 .build()
         });
 
+        let refused_offers_skipped = REFUSED_OFFERS_SKIPPED.get_or_init(|| {
+            meter
+                .u64_counter("amaru_metrics_txRefusedOffersSkippedNum_int")
+                .with_description("offers of recently filter-refused transactions acknowledged without a fetch")
+                .with_unit("int")
+                .build()
+        });
+
         if self.early_delivered > 0 {
             early_peeks.add(self.early_delivered, &[KeyValue::new("outcome", "delivered")]);
         }
         if self.early_dropped > 0 {
             early_peeks.add(self.early_dropped, &[KeyValue::new("outcome", "dropped")]);
+        }
+        if self.refused_offers_skipped > 0 {
+            refused_offers_skipped.add(self.refused_offers_skipped, &[]);
         }
     }
 }

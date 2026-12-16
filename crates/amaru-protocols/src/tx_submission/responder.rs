@@ -23,7 +23,8 @@ use std::{
 use ProtocolError::*;
 use TerminationCause::*;
 use amaru_kernel::{EraHistory, Peer, Transaction, TransactionId, cbor::WithOriginalBytes, to_cbor};
-use amaru_observability::{Instrument, debug, debug_span, error, trace, warn};
+use amaru_metrics::mempool::{MempoolMetricEvent, MempoolMetrics, TxInsertionOrigin, TxInsertionResult};
+use amaru_observability::{Instrument, debug, debug_span, error, info, trace, warn};
 use amaru_ouroboros::{
     ConnectionId, MempoolInsertResult, MempoolMsg, MempoolSeqNo, RemoteProtocol, TxInsertResult, TxOrigin,
     TxRejectReason,
@@ -32,6 +33,7 @@ use amaru_pure_stage::{DeserializerGuards, Effects, ScheduleId, StageRef, Void};
 
 use crate::{
     mempool_effects::{AsyncMempool, MempoolEffects, SerializableMempoolState},
+    metrics_effects::{Metrics, MetricsOps},
     mux::MuxMessage,
     peer_tracking_effects::PeerTrack,
     protocol::{
@@ -40,7 +42,7 @@ use crate::{
     },
     tx_submission::{
         Blocking, EraTaggedTxId, Message, ProtocolError, ResponderParams, State, TerminationCause, TxSizeMismatch,
-        ingress::{EarlyTx, ReleaseEarlyTxsEffect, ScreenTxsEffect, Screened},
+        ingress::{EarlyTx, RefusedAmongEffect, ReleaseEarlyTxsEffect, ScreenTxsEffect, Screened},
     },
 };
 
@@ -169,7 +171,8 @@ where
                 ResponderResult::ReplyTxIds(tx_ids) => {
                     // The id timer, if any, belongs to the request this reply answers.
                     self.cancel_inflight_timeout(eff).await;
-                    match self.process_tx_ids_reply(&mempool, tx_ids).await? {
+                    let refused = self.refused_among(&tx_ids, eff).await;
+                    match self.process_tx_ids_reply(&mempool, tx_ids, &refused).await? {
                         FetchOutcome::Action(action) => {
                             self.schedule_inflight_timeout(&action, eff).await;
                             Some(action)
@@ -414,16 +417,31 @@ where
         Some(ResponderAction::SendRequestTxIds { ack, req, blocking })
     }
 
+    /// With [`ResponderParams::ingress_hooks`], the advertised ids the embedder's filter refused recently.
+    /// Their bodies are never requested: like ids already in the mempool they are acknowledged unfetched,
+    /// which tx-submission allows (the responder chooses which bodies to request).
+    async fn refused_among(
+        &self,
+        tx_ids: &[(TransactionId, u32)],
+        eff: &Effects<Inputs<ResponderLocalIn>>,
+    ) -> BTreeSet<TransactionId> {
+        if !self.params.ingress_hooks || tx_ids.is_empty() {
+            return BTreeSet::new();
+        }
+        eff.external(RefusedAmongEffect::new(tx_ids.iter().map(|(tx_id, _)| *tx_id).collect())).await
+    }
+
     /// When receiving tx_ids and their sizes:
     ///
     ///  - Check if we did not receive too many
     ///  - Store them in unacked ids
-    ///  - Then request tx bodies of the txs we don't already have
+    ///  - Then request tx bodies of the txs we don't already have, nor were refused recently (`refused`)
     #[allow(clippy::expect_used)]
     async fn process_tx_ids_reply(
         &mut self,
         mempool: &dyn AsyncMempool<MempoolState>,
         tx_ids: Vec<(TransactionId, u32)>,
+        refused: &BTreeSet<TransactionId>,
     ) -> anyhow::Result<FetchOutcome> {
         debug!(protocols::tx_submission::responder::REPLY_TX_IDS_RECEIVED, peer = self.peer, count = tx_ids.len());
         let max_window: usize = self.params.max_window.get().into();
@@ -470,7 +488,7 @@ where
                         entry.refcount.checked_add(1).expect("refcount overflow: protocol invariant violated");
                 }
                 Entry::Vacant(v) => {
-                    let status = if mempool.contains(&tx_id).await {
+                    let status = if refused.contains(&tx_id) || mempool.contains(&tx_id).await {
                         debug!(protocols::tx_submission::responder::SKIP_FETCH, peer = self.peer, id = tx_id);
                         TxStatus::Done
                     } else {
@@ -662,7 +680,9 @@ where
 
     /// [`insert_txs`](Self::insert_txs) with the embedder's ingress hooks.
     ///
-    /// The bodies are screened before anything is queued, then the batch is *sent* to the mempool stage, and
+    /// The bodies are screened before anything is queued: those the embedder's filter refuses are answered
+    /// [`TxRejectReason::Filtered`] here, never validated, and remembered so that later offers are not
+    /// fetched. The rest are *sent* to the mempool stage as one batch, and
     /// only once it is admitted to that stage's mailbox are the new bodies handed to the early observer. An
     /// embedder that reacts by submitting a local child of one of them therefore enqueues the child behind
     /// its parent, and the mempool stage, which handles its mailbox in order, validates the child against a
@@ -676,7 +696,10 @@ where
         eff: &Effects<Inputs<ResponderLocalIn>>,
     ) -> anyhow::Result<Option<ResponderAction>> {
         let origin = self.origin.clone();
-        let Screened { admitted, early } = eff.external(ScreenTxsEffect::new(txs, origin.clone())).await;
+        let Screened { admitted, refused, early } = eff.external(ScreenTxsEffect::new(txs, origin.clone())).await;
+        if !refused.is_empty() {
+            self.record_filtered(&refused, eff).await;
+        }
 
         if admitted.is_empty() {
             self.release_early_txs(early, eff).await;
@@ -692,6 +715,23 @@ where
         self.awaiting_insert = true;
         self.arm_timeout(self.params.mempool_insert_timeout.as_duration(), eff).await;
         Ok(None)
+    }
+
+    /// Trace and count refused bodies exactly as the mempool stage does for its own rejections.
+    async fn record_filtered(&self, refused: &[TransactionId], eff: &Effects<Inputs<ResponderLocalIn>>) {
+        let mempool = MempoolEffects::<MempoolState>::new(eff.clone());
+        let amaru_ouroboros::MempoolState { size_bytes, tx_count } = mempool.state().await;
+        let origin = match self.origin {
+            TxOrigin::Local => TxInsertionOrigin::Local,
+            TxOrigin::Remote(_) => TxInsertionOrigin::Remote,
+        };
+        let metrics = Metrics::new(eff);
+        for tx_id in refused {
+            log_insert_result(&TxInsertResult::rejected(*tx_id, TxRejectReason::Filtered));
+            info!(mempool::transaction::REJECTED, id = tx_id, reason = "filtered".to_string());
+            let event = MempoolMetricEvent::TxInsertion { origin, result: TxInsertionResult::RejectedFiltered };
+            metrics.record(MempoolMetrics { size_bytes, tx_count, event }.into()).await;
+        }
     }
 
     async fn release_early_txs(&self, early: Vec<EarlyTx>, eff: &Effects<Inputs<ResponderLocalIn>>) {
@@ -1037,7 +1077,7 @@ mod tests {
         mux::{HandlerMessage, MuxMessage, Sent},
         tx_submission::{
             DEFAULT_FETCH_BATCH_BYTES, DEFAULT_MAX_OUTSTANDING_TX_IDS, EraTaggedTx, assert_actions_eq,
-            ingress::{EarlyTxObserver, ResourceTxIngress, TxIngress},
+            ingress::{EarlyTxObserver, IngressFilter, ResourceTxIngress, TxIngress},
             tests::create_transactions,
         },
     };
@@ -1559,7 +1599,7 @@ mod tests {
         let rt = Runtime::new().unwrap();
         let (observer, seen) = recording_observer();
         let batches = Arc::new(Mutex::new(Vec::new()));
-        let ingress = Arc::new(TxIngress::new(Some(observer)));
+        let ingress = Arc::new(TxIngress::new(None, Some(observer)));
         let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), true, batches.clone());
         let txs = create_transactions(2);
 
@@ -1592,7 +1632,7 @@ mod tests {
     fn with_ingress_hooks_a_re_offered_body_is_observed_once() {
         let rt = Runtime::new().unwrap();
         let (observer, seen) = recording_observer();
-        let ingress = Arc::new(TxIngress::new(Some(observer)));
+        let ingress = Arc::new(TxIngress::new(None, Some(observer)));
         let mut first =
             build_harness(&rt, hooks_params(), remote_origin(), Some(ingress.clone()), true, Arc::default());
         let mut second = build_harness(
@@ -1620,7 +1660,7 @@ mod tests {
     #[test]
     fn with_ingress_hooks_an_unanswered_batch_terminates_after_the_insert_timeout() {
         let rt = Runtime::new().unwrap();
-        let ingress = Arc::new(TxIngress::new(None));
+        let ingress = Arc::new(TxIngress::new(None, None));
         let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), false, Arc::default());
         let txs = create_transactions(1);
         init_and_request_txs(&mut h, &txs);
@@ -1638,7 +1678,7 @@ mod tests {
     #[test]
     fn with_ingress_hooks_capacity_callbacks_wait_for_the_insert_results() {
         let rt = Runtime::new().unwrap();
-        let ingress = Arc::new(TxIngress::new(None));
+        let ingress = Arc::new(TxIngress::new(None, None));
         let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), false, Arc::default());
         let txs = create_transactions(1);
         init_and_request_txs(&mut h, &txs);
@@ -1653,14 +1693,81 @@ mod tests {
         assert!(responder.awaiting_insert);
     }
 
+    fn refusing(refused: Vec<TransactionId>) -> IngressFilter {
+        Arc::new(move |tx: &WithOriginalBytes<Transaction>| !refused.contains(&tx.tx_id()))
+    }
+
+    #[test]
+    fn with_ingress_hooks_a_refused_body_is_never_queued_and_its_re_offer_is_never_fetched() {
+        let rt = Runtime::new().unwrap();
+        let txs = create_transactions(2);
+        let (observer, seen) = recording_observer();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let ingress = Arc::new(TxIngress::new(Some(refusing(vec![txs[1].tx_id()])), Some(observer)));
+        let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress.clone()), true, batches.clone());
+
+        feed(&mut h, Message::Init);
+        pump_without_advancing(&mut h);
+        feed(&mut h, reply_tx_ids_msg(&txs, &[0, 1]));
+        pump_without_advancing(&mut h);
+        feed(&mut h, reply_txs_msg(&txs, &[0, 1]));
+        // Recording the refusal's metric takes simulated time.
+        h.running.run(Run::skip_and_resolve());
+
+        assert_eq!(*batches.lock().unwrap(), vec![vec![txs[0].tx_id()]], "the refused body is never validated");
+        assert_eq!(seen.lock().unwrap().len(), 2, "refused bodies are still observed");
+
+        // Another peer offers the refused transaction: it is acknowledged without a fetch.
+        let mut other = build_harness(
+            &rt,
+            hooks_params(),
+            TxOrigin::Remote(Peer::for_test(3007)),
+            Some(ingress),
+            true,
+            batches.clone(),
+        );
+        feed(&mut other, Message::Init);
+        pump_without_advancing(&mut other);
+        feed(&mut other, reply_tx_ids_msg(&txs, &[1]));
+        pump_without_advancing(&mut other);
+
+        let (proto, responder) = other.running.get_state(&other.tx_sub).expect("responder still running");
+        assert_eq!(*proto, State::TxIdsBlocking, "no RequestTxs: the id is acknowledged in the next RequestTxIds");
+        assert!(responder.unacked.is_empty());
+        assert_eq!(batches.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn with_ingress_hooks_a_fully_refused_reply_queues_nothing_and_carries_on() {
+        let rt = Runtime::new().unwrap();
+        let txs = create_transactions(2);
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let ingress = Arc::new(TxIngress::new(Some(refusing(vec![txs[0].tx_id(), txs[1].tx_id()])), None));
+        let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), true, batches.clone());
+
+        feed(&mut h, Message::Init);
+        pump_without_advancing(&mut h);
+        feed(&mut h, reply_tx_ids_msg(&txs, &[0, 1]));
+        pump_without_advancing(&mut h);
+        feed(&mut h, reply_txs_msg(&txs, &[0, 1]));
+        // Recording the refusal's metric takes simulated time.
+        h.running.run(Run::skip_and_resolve());
+
+        assert!(batches.lock().unwrap().is_empty());
+        let (proto, responder) = h.running.get_state(&h.tx_sub).expect("responder still running");
+        assert_eq!(*proto, State::TxIdsBlocking);
+        assert!(!responder.awaiting_insert);
+        assert!(responder.unacked.is_empty());
+    }
+
     #[test]
     fn without_ingress_hooks_the_responder_never_consults_them() {
         let rt = Runtime::new().unwrap();
         let (observer, seen) = recording_observer();
         let batches = Arc::new(Mutex::new(Vec::new()));
-        let ingress = Arc::new(TxIngress::new(Some(observer)));
-        let mut h = build_harness(&rt, test_params(), remote_origin(), Some(ingress), true, batches.clone());
         let txs = create_transactions(2);
+        let ingress = Arc::new(TxIngress::new(Some(refusing(vec![txs[0].tx_id(), txs[1].tx_id()])), Some(observer)));
+        let mut h = build_harness(&rt, test_params(), remote_origin(), Some(ingress), true, batches.clone());
 
         feed(&mut h, Message::Init);
         pump_without_advancing(&mut h);
@@ -1897,7 +2004,8 @@ mod tests {
         let mempool = full_mempool();
 
         let tx_ids = advertised(&txs, &[0, 1]);
-        let outcome = responder.process_tx_ids_reply(&mempool, tx_ids).await.expect("no protocol error");
+        let outcome =
+            responder.process_tx_ids_reply(&mempool, tx_ids, &BTreeSet::new()).await.expect("no protocol error");
 
         assert!(matches!(outcome, FetchOutcome::AwaitingCapacity), "expected AwaitingCapacity, got {outcome:?}");
         // Both tx_ids retained as Pending for retry once capacity returns.
@@ -1924,7 +2032,7 @@ mod tests {
         // First the mempool is full.
         let full = full_mempool();
         let tx_ids = advertised(&txs, &[0, 1]);
-        let outcome = responder.process_tx_ids_reply(&full, tx_ids).await.expect("no protocol error");
+        let outcome = responder.process_tx_ids_reply(&full, tx_ids, &BTreeSet::new()).await.expect("no protocol error");
         assert!(matches!(outcome, FetchOutcome::AwaitingCapacity));
 
         // Then the mempool drains and we can fetch transactions
@@ -2008,7 +2116,7 @@ mod tests {
             let action = match r {
                 ResponderResult::Init => responder.initialize_state(mempool).await,
                 ResponderResult::ReplyTxIds(tx_ids) => {
-                    match responder.process_tx_ids_reply(mempool, tx_ids).await? {
+                    match responder.process_tx_ids_reply(mempool, tx_ids, &BTreeSet::new()).await? {
                         FetchOutcome::Action(a) => Some(a),
                         // Tests use unbounded mempools, so this branch is unreachable here.
                         FetchOutcome::AwaitingCapacity => None,

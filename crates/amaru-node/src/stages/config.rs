@@ -47,7 +47,7 @@ use crate::{
 /// Prefer [`crate::NodeBuilder`] for embedding; this struct remains the full explicit surface
 /// used by the CLI, tests, and advanced callers.
 /// An embedder's predicate over a transaction received from a remote peer: `true` admits it. It runs on
-/// the mempool's insertion path, so it must be pure and fast (no I/O, no blocking).
+/// the tx-submission responder before validation, so it must be pure and fast (no I/O, no blocking).
 pub type MempoolFilter = Arc<dyn Fn(amaru_kernel::TransactionRef<'_>) -> bool + Send + Sync>;
 
 pub struct Config {
@@ -105,8 +105,9 @@ pub struct Config {
     pub observers: amaru_ledger::LedgerObservers,
 
     /// Optional embedder filter over transactions received from remote peers (`true` admits).
-    /// A refused transaction is answered `TxRejectReason::Filtered` and never stored nor relayed.
-    /// Local submissions are never filtered.
+    /// It runs before validation: a refused transaction is answered `TxRejectReason::Filtered`, never
+    /// validated, stored nor relayed, and its id is remembered for a few minutes so that later offers,
+    /// from any peer, are acknowledged without fetching the body. Local submissions are never filtered.
     pub mempool_filter: Option<MempoolFilter>,
 
     /// Optional embedder observer of transaction bodies received from remote peers, called before they

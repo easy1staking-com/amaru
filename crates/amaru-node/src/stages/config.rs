@@ -32,7 +32,10 @@ use amaru_metrics::Meter;
 use amaru_ouroboros::ChainStore;
 use amaru_protocols::{
     peer_sharing::{SHARE_REQUEST_INITIAL_DELAY, SHARE_REQUEST_INTERVAL},
-    tx_submission::{ResponderParams, ingress::EarlyTxObserver},
+    tx_submission::{
+        ResponderParams,
+        ingress::{EarlyTxObserver, FilterVerdict, TxVerdictObserver},
+    },
 };
 use amaru_pure_stage::Instant;
 use amaru_stores::rocksdb::RocksDbConfig;
@@ -46,9 +49,10 @@ use crate::{
 ///
 /// Prefer [`crate::NodeBuilder`] for embedding; this struct remains the full explicit surface
 /// used by the CLI, tests, and advanced callers.
-/// An embedder's predicate over a transaction received from a remote peer: `true` admits it. It runs on
-/// the tx-submission responder before validation, so it must be pure and fast (no I/O, no blocking).
-pub type MempoolFilter = Arc<dyn Fn(amaru_kernel::TransactionRef<'_>) -> bool + Send + Sync>;
+/// An embedder's filter over a transaction received from a remote peer. It runs on the tx-submission
+/// responder before validation, so it must be fast (no I/O, no blocking). `FilterVerdict::from(bool)` maps a
+/// predicate (`true` admits, `false` refuses without remembering).
+pub type MempoolFilter = Arc<dyn Fn(amaru_kernel::TransactionRef<'_>) -> FilterVerdict + Send + Sync>;
 
 pub struct Config {
     pub ledger_config: LedgerConfig,
@@ -104,10 +108,12 @@ pub struct Config {
     /// Optional embedder observers (adopted blocks, full stake summaries).
     pub observers: amaru_ledger::LedgerObservers,
 
-    /// Optional embedder filter over transactions received from remote peers (`true` admits).
+    /// Optional embedder filter over transactions received from remote peers.
     /// It runs before validation: a refused transaction is answered `TxRejectReason::Filtered`, never
-    /// validated, stored nor relayed, and its id is remembered for a few minutes so that later offers,
-    /// from any peer, are acknowledged without fetching the body. Local submissions are never filtered.
+    /// validated, stored nor relayed. Only with `FilterVerdict::RefuseRemember` is its id remembered for a few
+    /// minutes, so that later offers, from any peer, are acknowledged without fetching the body; with
+    /// `FilterVerdict::Refuse` every later copy is fetched and filtered again. Local submissions are never
+    /// filtered.
     pub mempool_filter: Option<MempoolFilter>,
 
     /// Optional embedder observer of transaction bodies received from remote peers, called before they
@@ -117,6 +123,13 @@ pub struct Config {
     /// mailbox, so a local submission spending the body's outputs is always validated after it.
     /// Local submissions are never observed.
     pub mempool_early: Option<EarlyTxObserver>,
+
+    /// Optional embedder observer of the validation outcome of each transaction the early observer took
+    /// (returned `true` for) and the filter admitted, once the mempool stage has answered its batch. It runs on
+    /// the tx-submission responder, never on the mempool stage, and must not block (a bounded channel's
+    /// `try_send`); a panic is counted. It does nothing without `mempool_early`. No verdict is reported when
+    /// the responder gives up on the batch (insert timeout).
+    pub mempool_verdict: Option<TxVerdictObserver>,
 
     /// Metrics sink. When `None`, [`build_and_run_node`](crate::build_and_run_node) uses
     /// [`Meter::default`] (no OpenTelemetry export, no local observer).
@@ -207,6 +220,7 @@ impl Default for Config {
             observers: amaru_ledger::LedgerObservers::default(),
             mempool_filter: None,
             mempool_early: None,
+            mempool_verdict: None,
             meter: None,
             realign_chain_store: true,
             forging_credentials: None,

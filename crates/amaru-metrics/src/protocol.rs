@@ -116,6 +116,8 @@ pub struct TxIngressMetrics {
     pub filter_panics: u64,
     /// Panics of the embedder's early observer (each counted as a drop).
     pub observer_panics: u64,
+    /// Panics of the embedder's verdict observer (each lost that verdict).
+    pub verdict_panics: u64,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -297,6 +299,9 @@ impl MetricRecorder for TxIngressMetrics {
         }
         if self.observer_panics > 0 {
             hook_panics.add(self.observer_panics, &[KeyValue::new("hook", "observer")]);
+        }
+        if self.verdict_panics > 0 {
+            hook_panics.add(self.verdict_panics, &[KeyValue::new("hook", "verdict")]);
         }
     }
 }

@@ -26,7 +26,7 @@ use amaru_consensus::performance::PeerMix;
 use amaru_kernel::{EraHistory, GlobalParameters, NetworkName};
 use amaru_ledger::LedgerObservers;
 use amaru_metrics::Meter;
-use amaru_protocols::tx_submission::ingress::EarlyTxObserver;
+use amaru_protocols::tx_submission::ingress::{EarlyTxObserver, TxVerdictObserver};
 use amaru_stores::rocksdb::RocksDbConfig;
 use anyhow::Context;
 use tokio::runtime::Handle;
@@ -68,6 +68,7 @@ pub struct NodeBuilder {
     observers: LedgerObservers,
     mempool_filter: Option<MempoolFilter>,
     mempool_early: Option<EarlyTxObserver>,
+    mempool_verdict: Option<TxVerdictObserver>,
     meter: Option<Arc<Meter>>,
 }
 
@@ -97,6 +98,7 @@ impl NodeBuilder {
             observers: LedgerObservers::default(),
             mempool_filter: None,
             mempool_early: None,
+            mempool_verdict: None,
             meter: None,
         })
     }
@@ -195,7 +197,7 @@ impl NodeBuilder {
         self
     }
 
-    /// Filter transactions received from remote peers before they enter the mempool (`true` admits).
+    /// Filter transactions received from remote peers before they enter the mempool.
     /// See [`Config::mempool_filter`].
     pub fn mempool_filter(mut self, filter: MempoolFilter) -> Self {
         self.mempool_filter = Some(filter);
@@ -206,6 +208,13 @@ impl NodeBuilder {
     /// See [`Config::mempool_early`].
     pub fn mempool_early(mut self, observer: EarlyTxObserver) -> Self {
         self.mempool_early = Some(observer);
+        self
+    }
+
+    /// Observe the validation outcome of each transaction the early observer took.
+    /// See [`Config::mempool_verdict`].
+    pub fn mempool_verdict(mut self, observer: TxVerdictObserver) -> Self {
+        self.mempool_verdict = Some(observer);
         self
     }
 
@@ -265,6 +274,7 @@ impl NodeBuilder {
             observers: self.observers,
             mempool_filter: self.mempool_filter,
             mempool_early: self.mempool_early,
+            mempool_verdict: self.mempool_verdict,
             meter: self.meter,
             ..Config::default()
         };

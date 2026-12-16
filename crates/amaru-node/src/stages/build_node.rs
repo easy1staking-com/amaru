@@ -574,9 +574,9 @@ fn register_resources(
             .mempool_filter
             .clone()
             .map(|filter| Arc::new(move |tx: &WithOriginalBytes<Transaction>| filter(tx.tx_ref())) as IngressFilter);
-        stage_graph
-            .resources()
-            .put::<ResourceTxIngress>(Arc::new(TxIngress::new(filter, config.mempool_early.clone())));
+        let ingress =
+            TxIngress::new(filter, config.mempool_early.clone()).with_verdicts(config.mempool_verdict.clone());
+        stage_graph.resources().put::<ResourceTxIngress>(Arc::new(ingress));
     }
 
     stage_graph.resources().put::<ResourceConsensusParameters>(consensus_parameters);

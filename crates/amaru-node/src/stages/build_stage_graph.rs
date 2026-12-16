@@ -296,6 +296,7 @@ impl NodeStages {
 mod tests {
     use std::sync::Arc;
 
+    use amaru_protocols::tx_submission::ingress::FilterVerdict;
     use amaru_pure_stage::DEFAULT_MAILBOX_SIZE;
 
     use super::{peer_mailbox_size, tx_submission_params};
@@ -304,14 +305,14 @@ mod tests {
     #[test]
     fn without_embedder_hooks_the_tx_submission_params_are_untouched() {
         let config = Config::default();
-        assert!(config.mempool_filter.is_none() && config.mempool_early.is_none());
+        assert!(config.mempool_filter.is_none() && config.mempool_early.is_none() && config.mempool_verdict.is_none());
         assert_eq!(tx_submission_params(&config), config.tx_submission_responder_params);
         assert!(!tx_submission_params(&config).ingress_hooks);
     }
 
     #[test]
     fn a_mempool_filter_or_an_early_observer_switches_the_ingress_hooks_on() {
-        let admit_all = |_: amaru_kernel::TransactionRef<'_>| true;
+        let admit_all = |_: amaru_kernel::TransactionRef<'_>| FilterVerdict::Admit;
         let filtered = Config { mempool_filter: Some(Arc::new(admit_all)), ..Config::default() };
         assert!(tx_submission_params(&filtered).ingress_hooks);
 

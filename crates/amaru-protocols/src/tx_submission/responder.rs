@@ -42,7 +42,10 @@ use crate::{
     },
     tx_submission::{
         Blocking, EraTaggedTxId, Message, ProtocolError, ResponderParams, State, TerminationCause, TxSizeMismatch,
-        ingress::{EarlyTx, RefusedAmongEffect, ReleaseEarlyTxsEffect, ScreenTxsEffect, Screened},
+        ingress::{
+            EarlyTx, RefusedAmongEffect, ReleaseEarlyTxsEffect, Released, ScreenTxsEffect, Screened, TxVerdict,
+            TxVerdictsEffect,
+        },
     },
 };
 
@@ -353,6 +356,9 @@ pub struct TxSubmissionResponder<MempoolState = ()> {
     /// An `InsertBatch` was sent (with [`ResponderParams::ingress_hooks`] set) and its results are awaited as
     /// [`ResponderLocalIn::Inserted`]. The inflight timer is armed with `mempool_insert_timeout` meanwhile.
     awaiting_insert: bool,
+    /// The ids of the batch awaited as [`ResponderLocalIn::Inserted`] whose bodies the early observer took: their
+    /// [`TxVerdict`] is reported when the results arrive. Empty without a verdict observer.
+    peeked: Vec<TransactionId>,
     /// Lazily-initialised contramap from `()` to `ResponderLocalIn::CapacityAvailable`, used as
     /// the `caller` ref for `MempoolMsg::SubscribeCapacity`. Stays `StageRef::blackhole()` until
     /// the first time we hit back-pressure.
@@ -401,6 +407,7 @@ where
                 timeout_generation: 0,
                 capacity_subscribed: false,
                 awaiting_insert: false,
+                peeked: Vec::new(),
                 capacity_callback: StageRef::blackhole(),
                 origin,
                 muxer,
@@ -701,6 +708,7 @@ where
         let Screened { admitted, refused, early } = eff.external(ScreenTxsEffect::new(txs, origin.clone())).await;
 
         if admitted.is_empty() {
+            // Only refused bodies: nothing awaits a verdict.
             self.release_early_txs(early, eff).await;
             self.record_filtered(&refused, eff).await;
             return Ok(Some(self.next_tx_ids_request(eff).await));
@@ -715,7 +723,7 @@ where
             eff.me_ref().contramap(|results| Inputs::<ResponderLocalIn>::Local(ResponderLocalIn::Inserted(results)));
         let offer = MempoolMsg::InsertBatch { txs: admitted.clone(), origin: origin.clone(), caller };
         if eff.try_send(&self.mempool_stage, offer).await == TrySend::Queued {
-            self.release_early_txs(early, eff).await;
+            self.peeked = self.release_early_txs(early, eff).await;
             self.record_filtered(&refused, eff).await;
             self.awaiting_insert = true;
             self.arm_timeout(self.params.mempool_insert_timeout.as_duration(), eff).await;
@@ -728,16 +736,19 @@ where
             })
             .await;
         match admission {
+            // Degraded: the observer runs only now, after validation, so the verdicts follow at once.
             CallAdmission::Reply(results) => {
-                self.release_early_txs(early, eff).await;
+                let peeked = self.release_early_txs(early, eff).await;
                 self.record_filtered(&refused, eff).await;
                 for result in &results {
                     log_insert_result(result);
                 }
+                self.report_verdicts(peeked, &results, eff).await;
                 Ok(Some(self.next_tx_ids_request(eff).await))
             }
             // Admitted, then the deadline passed: the batch stays queued and will be validated, and other peers
-            // will not fetch these bodies again, so observe them now (they are queued, ordering holds).
+            // will not fetch these bodies again, so observe them now (they are queued, ordering holds). No verdict
+            // will follow: nobody is left to receive the results.
             CallAdmission::TimedOut(_) => {
                 self.release_early_txs(early, eff).await;
                 self.record_filtered(&refused, eff).await;
@@ -779,15 +790,40 @@ where
         }
     }
 
-    async fn release_early_txs(&self, early: Vec<EarlyTx>, eff: &Effects<Inputs<ResponderLocalIn>>) {
-        if !early.is_empty() {
-            eff.external(ReleaseEarlyTxsEffect::new(early)).await;
+    /// Hand the early bodies to the observer. Returns the peeked ids, whose verdict is to be reported.
+    async fn release_early_txs(
+        &self,
+        early: Vec<EarlyTx>,
+        eff: &Effects<Inputs<ResponderLocalIn>>,
+    ) -> Vec<TransactionId> {
+        if early.is_empty() {
+            return Vec::new();
+        }
+        let Released { peeked, .. } = eff.external(ReleaseEarlyTxsEffect::new(early)).await;
+        peeked
+    }
+
+    /// Report the verdict of each peeked transaction among `results`, once per id.
+    async fn report_verdicts(
+        &self,
+        peeked: Vec<TransactionId>,
+        results: &[TxInsertResult],
+        eff: &Effects<Inputs<ResponderLocalIn>>,
+    ) {
+        if peeked.is_empty() {
+            return;
+        }
+        let mut pending: BTreeSet<TransactionId> = peeked.into_iter().collect();
+        let verdicts: Vec<TxVerdict> =
+            results.iter().filter(|result| pending.remove(result.tx_id())).cloned().map(TxVerdict::from).collect();
+        if !verdicts.is_empty() {
+            eff.external(TxVerdictsEffect::new(verdicts)).await;
         }
     }
 
     /// The mempool stage answered the batch sent by [`screen_and_send_txs`](Self::screen_and_send_txs):
-    /// log the results and request the next tx ids. A late answer, after the insert timeout terminated the
-    /// protocol, is ignored.
+    /// log the results, report the verdicts of the peeked bodies and request the next tx ids. A late answer,
+    /// after the insert timeout terminated the protocol, is ignored (its verdicts are never reported).
     async fn handle_inserted(
         &mut self,
         results: Vec<TxInsertResult>,
@@ -801,6 +837,8 @@ where
         for result in &results {
             log_insert_result(result);
         }
+        let peeked = std::mem::take(&mut self.peeked);
+        self.report_verdicts(peeked, &results, eff).await;
         let action = self.next_tx_ids_request(eff).await;
         self.schedule_inflight_timeout(&action, eff).await;
         Some(action)
@@ -883,6 +921,7 @@ where
         self.inflight_timeout_id = None;
         if self.awaiting_insert {
             self.awaiting_insert = false;
+            self.peeked.clear();
             error!(protocols::tx_submission::responder::MEMPOOL_TIMEOUT);
             return Some(ResponderAction::Error(MempoolBatchInsertFailedTimedout));
         }
@@ -1120,7 +1159,10 @@ mod tests {
         mux::{HandlerMessage, MuxMessage, Sent},
         tx_submission::{
             DEFAULT_FETCH_BATCH_BYTES, DEFAULT_MAX_OUTSTANDING_TX_IDS, EraTaggedTx, assert_actions_eq,
-            ingress::{EarlyTxObserver, IngressFilter, ResourceTxIngress, TxIngress},
+            ingress::{
+                EarlyTxObserver, FilterVerdict, IngressFilter, ResourceTxIngress, TxIngress, TxVerdict,
+                TxVerdictObserver,
+            },
             tests::create_transactions,
         },
     };
@@ -1531,16 +1573,23 @@ mod tests {
         mempool_answers: bool,
         batches: Arc<Mutex<Vec<Vec<TransactionId>>>>,
     ) -> TimeoutHarness {
-        let stub = MempoolStub { answers: mempool_answers, mailbox: amaru_pure_stage::DEFAULT_MAILBOX_SIZE };
+        let stub =
+            MempoolStub { answers: mempool_answers, mailbox: amaru_pure_stage::DEFAULT_MAILBOX_SIZE, invalid: None };
         build_harness_with(rt, params, origin, ingress, stub, batches)
     }
 
     /// How the stub mempool stage behaves. Besides `InsertBatch`, it treats each `SubscribeCapacity` as one
-    /// second of busy work, which lets a test keep its mailbox full.
+    /// second of busy work, which lets a test keep its mailbox full. When it answers, it rejects `invalid` as
+    /// invalid and accepts every other transaction.
     #[derive(Clone, Copy)]
     struct MempoolStub {
         answers: bool,
         mailbox: usize,
+        invalid: Option<TransactionId>,
+    }
+
+    fn invalid_for_test() -> TxRejectReason {
+        TxRejectReason::Invalid(TransactionValidationError::from(anyhow::anyhow!("invalid for test")))
     }
 
     fn build_harness_with(
@@ -1581,8 +1630,15 @@ mod tests {
                     MempoolMsg::InsertBatch { txs, caller, .. } => {
                         batches.lock().unwrap().push(txs.iter().map(|tx| tx.tx_id()).collect());
                         if stub.answers {
-                            let results =
-                                txs.iter().map(|tx| TxInsertResult::accepted(tx.tx_id(), MempoolSeqNo(0))).collect();
+                            let results = txs
+                                .iter()
+                                .map(|tx| match stub.invalid {
+                                    Some(invalid) if invalid == tx.tx_id() => {
+                                        TxInsertResult::rejected(invalid, invalid_for_test())
+                                    }
+                                    Some(_) | None => TxInsertResult::accepted(tx.tx_id(), MempoolSeqNo(0)),
+                                })
+                                .collect();
                             eff.send(&caller, results).await;
                         }
                     }
@@ -1689,6 +1745,10 @@ mod tests {
         let released = position(&effects, |e| is_external(e, "ReleaseEarlyTxsEffect")).expect("the observer runs");
         assert!(queued < released, "the observer must run only once the batch is in the mempool mailbox");
         assert!(position(&effects, |e| is_message_to_mempool(e, "call")).is_none());
+        assert!(
+            position(&effects, |e| is_external(e, "TxVerdictsEffect")).is_none(),
+            "no verdict observer, no verdict effect"
+        );
 
         let (proto, responder) = h.running.get_state(&h.tx_sub).expect("responder still running");
         assert_eq!(*proto, State::TxIdsBlocking, "the insert results lead to the next RequestTxIds");
@@ -1722,7 +1782,7 @@ mod tests {
         answers: bool,
     ) -> TimeoutHarness {
         let ingress = Arc::new(TxIngress::new(None, Some(observer)));
-        let stub = MempoolStub { answers, mailbox: 1 };
+        let stub = MempoolStub { answers, mailbox: 1, invalid: None };
         build_harness_with(rt, params, remote_origin(), Some(ingress), stub, batches)
     }
 
@@ -1888,8 +1948,174 @@ mod tests {
         assert!(responder.awaiting_insert);
     }
 
-    fn refusing(refused: Vec<TransactionId>) -> IngressFilter {
-        Arc::new(move |tx: &WithOriginalBytes<Transaction>| !refused.contains(&tx.tx_id()))
+    fn refusing(refused: Vec<TransactionId>, refusal: FilterVerdict) -> IngressFilter {
+        Arc::new(
+            move |tx: &WithOriginalBytes<Transaction>| {
+                if refused.contains(&tx.tx_id()) { refusal } else { FilterVerdict::Admit }
+            },
+        )
+    }
+
+    fn recording_verdicts() -> (TxVerdictObserver, Arc<Mutex<Vec<TxVerdict>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let observer: TxVerdictObserver = Arc::new(move |verdict: TxVerdict| sink.lock().unwrap().push(verdict));
+        (observer, seen)
+    }
+
+    /// Init, offer `ids` of `txs` and deliver their bodies.
+    fn offer_and_deliver(h: &mut TimeoutHarness, txs: &[WithOriginalBytes<Transaction>], ids: &[usize]) {
+        feed(h, Message::Init);
+        pump_without_advancing(h);
+        feed(h, reply_tx_ids_msg(txs, ids));
+        pump_without_advancing(h);
+        feed(h, reply_txs_msg(txs, ids));
+        pump_without_advancing(h);
+    }
+
+    #[test]
+    fn with_ingress_hooks_a_verdict_follows_each_peeked_body_once() {
+        let rt = Runtime::new().unwrap();
+        let txs = create_transactions(2);
+        let (observer, _) = recording_observer();
+        let (verdicts, seen) = recording_verdicts();
+        let ingress = Arc::new(TxIngress::new(None, Some(observer)).with_verdicts(Some(verdicts)));
+        let stub = MempoolStub {
+            answers: true,
+            mailbox: amaru_pure_stage::DEFAULT_MAILBOX_SIZE,
+            invalid: Some(txs[1].tx_id()),
+        };
+        let mut h =
+            build_harness_with(&rt, hooks_params(), remote_origin(), Some(ingress.clone()), stub, Arc::default());
+
+        offer_and_deliver(&mut h, &txs, &[0, 1]);
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                TxVerdict { tx_id: txs[0].tx_id(), inserted: true, reason: None },
+                TxVerdict { tx_id: txs[1].tx_id(), inserted: false, reason: Some(invalid_for_test()) },
+            ]
+        );
+        let effects = suspended_effects(&h);
+        let released = position(&effects, |e| is_external(e, "ReleaseEarlyTxsEffect")).expect("the observer runs");
+        let reported = position(&effects, |e| is_external(e, "TxVerdictsEffect")).expect("the verdicts follow");
+        assert!(released < reported);
+        let (proto, responder) = h.running.get_state(&h.tx_sub).expect("responder still running");
+        assert_eq!(*proto, State::TxIdsBlocking);
+        assert!(responder.peeked.is_empty());
+
+        // Another peer delivers the same bodies: they were peeked already, so no second verdict.
+        let mut other = build_harness_with(
+            &rt,
+            hooks_params(),
+            TxOrigin::Remote(Peer::for_test(3007)),
+            Some(ingress),
+            stub,
+            Arc::default(),
+        );
+        offer_and_deliver(&mut other, &txs, &[0, 1]);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(position(&suspended_effects(&other), |e| is_external(e, "TxVerdictsEffect")).is_none());
+    }
+
+    #[test]
+    fn with_ingress_hooks_a_fallback_batch_reports_its_verdicts_once_answered() {
+        let rt = Runtime::new().unwrap();
+        let txs = create_transactions(1);
+        let (observer, observed) = recording_observer();
+        let (verdicts, seen) = recording_verdicts();
+        let ingress = Arc::new(TxIngress::new(None, Some(observer)).with_verdicts(Some(verdicts)));
+        let stub = MempoolStub { answers: true, mailbox: 1, invalid: None };
+        let mut h = build_harness_with(&rt, hooks_params(), remote_origin(), Some(ingress), stub, Arc::default());
+        init_and_request_txs(&mut h, &txs);
+
+        fill_mempool_mailbox(&mut h);
+        feed(&mut h, reply_txs_msg(&txs, &[0]));
+        h.running.run(Run::skip_and_resolve());
+
+        assert_eq!(observed.lock().unwrap().len(), 1);
+        assert_eq!(*seen.lock().unwrap(), vec![TxVerdict { tx_id: txs[0].tx_id(), inserted: true, reason: None }]);
+        let effects = suspended_effects(&h);
+        let called = position(&effects, |e| is_message_to_mempool(e, "call")).expect("the batch is called");
+        let reported = position(&effects, |e| is_external(e, "TxVerdictsEffect")).expect("the verdicts follow");
+        assert!(called < reported);
+    }
+
+    #[test]
+    fn with_ingress_hooks_a_panicking_verdict_hook_is_harmless() {
+        let rt = Runtime::new().unwrap();
+        let txs = create_transactions(2);
+        let (observer, _) = recording_observer();
+        let verdicts: TxVerdictObserver = Arc::new(|_: TxVerdict| panic!("verdict hook bug"));
+        let ingress = Arc::new(TxIngress::new(None, Some(observer)).with_verdicts(Some(verdicts)));
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), true, batches.clone());
+
+        offer_and_deliver(&mut h, &txs, &[0, 1]);
+
+        assert!(position(&suspended_effects(&h), |e| is_external(e, "TxVerdictsEffect")).is_some());
+        assert_eq!(*batches.lock().unwrap(), vec![vec![txs[0].tx_id(), txs[1].tx_id()]]);
+        let (proto, responder) = h.running.get_state(&h.tx_sub).expect("the responder survives the panic");
+        assert_eq!(*proto, State::TxIdsBlocking);
+        assert!(responder.unacked.is_empty());
+    }
+
+    #[test]
+    fn with_ingress_hooks_an_unanswered_batch_reports_no_verdict() {
+        let rt = Runtime::new().unwrap();
+        let txs = create_transactions(1);
+        let (observer, observed) = recording_observer();
+        let (verdicts, seen) = recording_verdicts();
+        let ingress = Arc::new(TxIngress::new(None, Some(observer)).with_verdicts(Some(verdicts)));
+        let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), false, Arc::default());
+        init_and_request_txs(&mut h, &txs);
+        feed(&mut h, reply_txs_msg(&txs, &[0]));
+        pump_without_advancing(&mut h);
+        let (_, responder) = h.running.get_state(&h.tx_sub).expect("responder awaits the mempool");
+        assert_eq!(responder.peeked, vec![txs[0].tx_id()]);
+
+        h.running.run(Run::skip_and_resolve()).assert_terminated("tx_sub");
+        assert_eq!(observed.lock().unwrap().len(), 1);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn with_ingress_hooks_a_plain_refusal_is_fetched_again_but_observed_once() {
+        let rt = Runtime::new().unwrap();
+        let txs = create_transactions(1);
+        let (observer, seen) = recording_observer();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let ingress =
+            Arc::new(TxIngress::new(Some(refusing(vec![txs[0].tx_id()], FilterVerdict::Refuse)), Some(observer)));
+        let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress.clone()), true, batches.clone());
+        offer_and_deliver(&mut h, &txs, &[0]);
+        h.running.run(Run::skip_and_resolve());
+
+        // Another peer offers the refused transaction: it is fetched and filtered again.
+        let mut other = build_harness(
+            &rt,
+            hooks_params(),
+            TxOrigin::Remote(Peer::for_test(3007)),
+            Some(ingress),
+            true,
+            batches.clone(),
+        );
+        feed(&mut other, Message::Init);
+        pump_without_advancing(&mut other);
+        feed(&mut other, reply_tx_ids_msg(&txs, &[0]));
+        pump_without_advancing(&mut other);
+        let (proto, _) = other.running.get_state(&other.tx_sub).expect("responder still running");
+        assert_eq!(*proto, State::Txs, "a plain refusal is not remembered: the body is requested");
+        feed(&mut other, reply_txs_msg(&txs, &[0]));
+        other.running.run(Run::skip_and_resolve());
+
+        assert!(batches.lock().unwrap().is_empty(), "refused again, never validated");
+        let seen: Vec<_> = seen.lock().unwrap().iter().map(|tx| (tx.tx_id, tx.admitted, tx.peer)).collect();
+        assert_eq!(seen, vec![(txs[0].tx_id(), false, Peer::for_test(3005))], "observed at most once per id");
+        let (proto, responder) = other.running.get_state(&other.tx_sub).expect("responder still running");
+        assert_eq!(*proto, State::TxIdsBlocking);
+        assert!(responder.unacked.is_empty());
     }
 
     #[test]
@@ -1898,7 +2124,10 @@ mod tests {
         let txs = create_transactions(2);
         let (observer, seen) = recording_observer();
         let batches = Arc::new(Mutex::new(Vec::new()));
-        let ingress = Arc::new(TxIngress::new(Some(refusing(vec![txs[1].tx_id()])), Some(observer)));
+        let ingress = Arc::new(TxIngress::new(
+            Some(refusing(vec![txs[1].tx_id()], FilterVerdict::RefuseRemember)),
+            Some(observer),
+        ));
         let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress.clone()), true, batches.clone());
 
         feed(&mut h, Message::Init);
@@ -1938,7 +2167,10 @@ mod tests {
         let txs = create_transactions(2);
         let batches = Arc::new(Mutex::new(Vec::new()));
         let (observer, seen) = recording_observer();
-        let ingress = Arc::new(TxIngress::new(Some(refusing(vec![txs[0].tx_id(), txs[1].tx_id()])), Some(observer)));
+        let ingress = Arc::new(TxIngress::new(
+            Some(refusing(vec![txs[0].tx_id(), txs[1].tx_id()], FilterVerdict::Refuse)),
+            Some(observer),
+        ));
         let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), true, batches.clone());
 
         feed(&mut h, Message::Init);
@@ -1962,9 +2194,16 @@ mod tests {
     fn without_ingress_hooks_the_responder_never_consults_them() {
         let rt = Runtime::new().unwrap();
         let (observer, seen) = recording_observer();
+        let (verdicts, verdicts_seen) = recording_verdicts();
         let batches = Arc::new(Mutex::new(Vec::new()));
         let txs = create_transactions(2);
-        let ingress = Arc::new(TxIngress::new(Some(refusing(vec![txs[0].tx_id(), txs[1].tx_id()])), Some(observer)));
+        let ingress = Arc::new(
+            TxIngress::new(
+                Some(refusing(vec![txs[0].tx_id(), txs[1].tx_id()], FilterVerdict::RefuseRemember)),
+                Some(observer),
+            )
+            .with_verdicts(Some(verdicts)),
+        );
         let mut h = build_harness(&rt, test_params(), remote_origin(), Some(ingress), true, batches.clone());
 
         feed(&mut h, Message::Init);
@@ -1976,6 +2215,7 @@ mod tests {
 
         assert_eq!(*batches.lock().unwrap(), vec![vec![txs[0].tx_id(), txs[1].tx_id()]]);
         assert!(seen.lock().unwrap().is_empty());
+        assert!(verdicts_seen.lock().unwrap().is_empty());
         let effects = suspended_effects(&h);
         assert!(position(&effects, |e| is_message_to_mempool(e, "call")).is_some(), "upstream calls the mempool");
         assert!(position(&effects, |e| is_message_to_mempool(e, "try_send")).is_none());

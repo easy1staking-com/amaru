@@ -61,7 +61,9 @@ pub use amaru_consensus::performance::{PeerMix, PeerMixParseError};
 pub use amaru_metrics::{METRICS_METER_NAME, Meter};
 pub use amaru_observability::{FieldValue, TelemetryCaptureLayer, TelemetryRecord, subscribe_telemetry};
 pub use amaru_ouroboros_traits::{MempoolSeqNo, TransactionValidationError, TxInsertResult, TxOrigin, TxRejectReason};
-pub use amaru_protocols::tx_submission::ingress::{EarlyTx, EarlyTxObserver};
+pub use amaru_protocols::tx_submission::ingress::{
+    EarlyTx, EarlyTxObserver, FilterVerdict, TxVerdict, TxVerdictObserver,
+};
 pub use amaru_pure_stage::CallError;
 pub use builder::{NodeBuilder, default_store_paths, path_is_populated};
 pub use chain_realign::{ClearValidity, realign_chain_store_to};

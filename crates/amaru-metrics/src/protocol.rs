@@ -73,6 +73,7 @@ pub enum ProtocolMetrics {
     ConnectionManager(ConnectionManagerMetrics),
     ServedBlockCount(ServedBlockCountMetrics),
     TipBlock(TipBlockMetrics),
+    TxIngress(TxIngressMetrics),
 }
 
 /// Connections past their handshake, as counted by the connection manager. They are exported under the names
@@ -102,6 +103,15 @@ pub struct TipBlockMetrics {
     pub issuer_verification_key_hash: String,
 }
 
+/// What the embedder's hooks over transaction bodies received from remote peers did, since the last report.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TxIngressMetrics {
+    /// Early transactions the embedder's observer took.
+    pub early_delivered: u64,
+    /// Early transactions the embedder's observer dropped (it was not keeping up).
+    pub early_dropped: u64,
+}
+
 #[cfg(target_arch = "wasm32")]
 impl MetricRecorder for ProtocolMetrics {
     fn record_to_meter(&self, _meter: &Meter) {}
@@ -114,6 +124,7 @@ impl MetricRecorder for ProtocolMetrics {
             ProtocolMetrics::ConnectionManager(metrics) => metrics.record_to_meter(meter),
             ProtocolMetrics::ServedBlockCount(metrics) => metrics.record_to_meter(meter),
             ProtocolMetrics::TipBlock(metrics) => metrics.record_to_meter(meter),
+            ProtocolMetrics::TxIngress(metrics) => metrics.record_to_meter(meter),
         }
     }
 }
@@ -223,6 +234,37 @@ impl MetricRecorder for TipBlockMetrics {
                 ]
             },
         );
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl MetricRecorder for TxIngressMetrics {
+    fn record_to_meter(&self, _meter: &Meter) {}
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MetricRecorder for TxIngressMetrics {
+    fn record_to_meter(&self, meter: &Meter) {
+        static EARLY_PEEKS: OnceLock<Counter<u64>> = OnceLock::new();
+
+        let Some(meter) = meter.get() else {
+            return;
+        };
+
+        let early_peeks = EARLY_PEEKS.get_or_init(|| {
+            meter
+                .u64_counter("amaru_metrics_txEarlyPeekNum_int")
+                .with_description("transactions handed to the embedder's early observer, labelled by outcome")
+                .with_unit("int")
+                .build()
+        });
+
+        if self.early_delivered > 0 {
+            early_peeks.add(self.early_delivered, &[KeyValue::new("outcome", "delivered")]);
+        }
+        if self.early_dropped > 0 {
+            early_peeks.add(self.early_dropped, &[KeyValue::new("outcome", "dropped")]);
+        }
     }
 }
 

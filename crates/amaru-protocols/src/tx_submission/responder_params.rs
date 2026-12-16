@@ -31,6 +31,9 @@ pub struct ResponderParams {
     pub fetch_batch_bytes: NonZeroU64,
     pub inflight_fetch_timeout: NonZeroDuration,
     pub mempool_insert_timeout: NonZeroDuration,
+    /// Run the embedder's ingress hooks (see [`crate::tx_submission::ingress`]) on every body received.
+    /// When `false` the responder never consults them.
+    pub ingress_hooks: bool,
 }
 
 pub const DEFAULT_MAX_OUTSTANDING_TX_IDS: NonZeroU16 =
@@ -52,6 +55,7 @@ impl Default for ResponderParams {
             fetch_batch_bytes: DEFAULT_FETCH_BATCH_BYTES,
             inflight_fetch_timeout: DEFAULT_INFLIGHT_FETCH_TIMEOUT,
             mempool_insert_timeout: DEFAULT_MEMPOOL_INSERT_TIMEOUT,
+            ingress_hooks: false,
         }
     }
 }
@@ -68,6 +72,11 @@ impl ResponderParams {
 
     pub fn with_mempool_insert_timeout(mut self, d: NonZeroDuration) -> Self {
         self.mempool_insert_timeout = d;
+        self
+    }
+
+    pub fn with_ingress_hooks(mut self, enabled: bool) -> Self {
+        self.ingress_hooks = enabled;
         self
     }
 }

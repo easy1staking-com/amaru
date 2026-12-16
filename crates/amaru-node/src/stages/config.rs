@@ -32,7 +32,7 @@ use amaru_metrics::Meter;
 use amaru_ouroboros::ChainStore;
 use amaru_protocols::{
     peer_sharing::{SHARE_REQUEST_INITIAL_DELAY, SHARE_REQUEST_INTERVAL},
-    tx_submission::ResponderParams,
+    tx_submission::{ResponderParams, ingress::EarlyTxObserver},
 };
 use amaru_pure_stage::Instant;
 use amaru_stores::rocksdb::RocksDbConfig;
@@ -108,6 +108,14 @@ pub struct Config {
     /// A refused transaction is answered `TxRejectReason::Filtered` and never stored nor relayed.
     /// Local submissions are never filtered.
     pub mempool_filter: Option<MempoolFilter>,
+
+    /// Optional embedder observer of transaction bodies received from remote peers, called before they
+    /// are queued for validation: once per transaction id per node run, with the original CBOR, the
+    /// delivering peer and the receive time. It must not block (a bounded channel's `try_send`); what it
+    /// drops is lost and counted. The observer runs only once the body's batch is in the mempool stage's
+    /// mailbox, so a local submission spending the body's outputs is always validated after it.
+    /// Local submissions are never observed.
+    pub mempool_early: Option<EarlyTxObserver>,
 
     /// Metrics sink. When `None`, [`build_and_run_node`](crate::build_and_run_node) uses
     /// [`Meter::default`] (no OpenTelemetry export, no local observer).
@@ -197,6 +205,7 @@ impl Default for Config {
             peer_sharing: true,
             observers: amaru_ledger::LedgerObservers::default(),
             mempool_filter: None,
+            mempool_early: None,
             meter: None,
             realign_chain_store: true,
             forging_credentials: None,

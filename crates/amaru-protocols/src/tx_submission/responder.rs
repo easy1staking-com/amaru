@@ -40,6 +40,7 @@ use crate::{
     },
     tx_submission::{
         Blocking, EraTaggedTxId, Message, ProtocolError, ResponderParams, State, TerminationCause, TxSizeMismatch,
+        ingress::{EarlyTx, ReleaseEarlyTxsEffect, ScreenTxsEffect, Screened},
     },
 };
 
@@ -127,7 +128,7 @@ where
                 // Capacity callbacks must only act while we are between requests because they
                 // potentially produce a new request while we are still not finished with the previous one.
                 self.capacity_subscribed = false;
-                if *proto == State::Idle {
+                if *proto == State::Idle && !self.awaiting_insert {
                     let mempool = MempoolEffects::<MempoolState>::new(eff.clone());
                     self.recheck_back_pressure(&mempool, eff).await
                 } else {
@@ -135,6 +136,7 @@ where
                 }
             }
             ResponderLocalIn::InflightTimeout { generation } => self.handle_inflight_timeout(proto, generation),
+            ResponderLocalIn::Inserted(results) => self.handle_inserted(results, eff).await,
         };
         Ok((action, self))
     }
@@ -268,6 +270,9 @@ pub enum ResponderLocalIn {
     /// unless cancelled by the matching reply. `generation` distinguishes a timer that was already
     /// queued when a later request replaced it.
     InflightTimeout { generation: u64 },
+    /// The mempool stage's answer to an `InsertBatch` sent with [`ResponderParams::ingress_hooks`] set: such a
+    /// batch is sent rather than called, so that the early observer runs once the batch is in the mailbox.
+    Inserted(Vec<TxInsertResult>),
 }
 
 /// Result of `process_tx_ids_reply`. The synchronous decision separates "what to send to the peer"
@@ -342,6 +347,9 @@ pub struct TxSubmissionResponder<MempoolState = ()> {
     timeout_generation: u64,
     /// Used to avoid registering multiple capacity subscriptions concurrently.
     capacity_subscribed: bool,
+    /// An `InsertBatch` was sent (with [`ResponderParams::ingress_hooks`] set) and its results are awaited as
+    /// [`ResponderLocalIn::Inserted`]. The inflight timer is armed with `mempool_insert_timeout` meanwhile.
+    awaiting_insert: bool,
     /// Lazily-initialised contramap from `()` to `ResponderLocalIn::CapacityAvailable`, used as
     /// the `caller` ref for `MempoolMsg::SubscribeCapacity`. Stays `StageRef::blackhole()` until
     /// the first time we hit back-pressure.
@@ -389,6 +397,7 @@ where
                 inflight_timeout_id: None,
                 timeout_generation: 0,
                 capacity_subscribed: false,
+                awaiting_insert: false,
                 capacity_callback: StageRef::blackhole(),
                 origin,
                 muxer,
@@ -623,6 +632,10 @@ where
             }
         }
 
+        if self.params.ingress_hooks {
+            return self.screen_and_send_txs(txs, eff).await;
+        }
+
         let origin = self.origin.clone();
         match eff
             .call(&self.mempool_stage, self.params.mempool_insert_timeout.as_duration(), move |caller| {
@@ -645,6 +658,69 @@ where
         let mempool = MempoolEffects::<MempoolState>::new(eff.clone());
         let (ack, req, blocking) = self.request_tx_ids(&mempool).await;
         Ok(Some(ResponderAction::SendRequestTxIds { ack, req, blocking }))
+    }
+
+    /// [`insert_txs`](Self::insert_txs) with the embedder's ingress hooks.
+    ///
+    /// The bodies are screened before anything is queued, then the batch is *sent* to the mempool stage, and
+    /// only once it is admitted to that stage's mailbox are the new bodies handed to the early observer. An
+    /// embedder that reacts by submitting a local child of one of them therefore enqueues the child behind
+    /// its parent, and the mempool stage, which handles its mailbox in order, validates the child against a
+    /// mempool that already holds the parent.
+    ///
+    /// The results come back as [`ResponderLocalIn::Inserted`]; until then the protocol stays idle, under the
+    /// `mempool_insert_timeout` timer, exactly as it stays suspended in the `call` of the plain path.
+    async fn screen_and_send_txs(
+        &mut self,
+        txs: Vec<WithOriginalBytes<Transaction>>,
+        eff: &Effects<Inputs<ResponderLocalIn>>,
+    ) -> anyhow::Result<Option<ResponderAction>> {
+        let origin = self.origin.clone();
+        let Screened { admitted, early } = eff.external(ScreenTxsEffect::new(txs, origin.clone())).await;
+
+        if admitted.is_empty() {
+            self.release_early_txs(early, eff).await;
+            let mempool = MempoolEffects::<MempoolState>::new(eff.clone());
+            let (ack, req, blocking) = self.request_tx_ids(&mempool).await;
+            return Ok(Some(ResponderAction::SendRequestTxIds { ack, req, blocking }));
+        }
+
+        let caller =
+            eff.me_ref().contramap(|results| Inputs::<ResponderLocalIn>::Local(ResponderLocalIn::Inserted(results)));
+        eff.send(&self.mempool_stage, MempoolMsg::InsertBatch { txs: admitted, origin, caller }).await;
+        self.release_early_txs(early, eff).await;
+        self.awaiting_insert = true;
+        self.arm_timeout(self.params.mempool_insert_timeout.as_duration(), eff).await;
+        Ok(None)
+    }
+
+    async fn release_early_txs(&self, early: Vec<EarlyTx>, eff: &Effects<Inputs<ResponderLocalIn>>) {
+        if !early.is_empty() {
+            eff.external(ReleaseEarlyTxsEffect::new(early)).await;
+        }
+    }
+
+    /// The mempool stage answered the batch sent by [`screen_and_send_txs`](Self::screen_and_send_txs):
+    /// log the results and request the next tx ids. A late answer, after the insert timeout terminated the
+    /// protocol, is ignored.
+    async fn handle_inserted(
+        &mut self,
+        results: Vec<TxInsertResult>,
+        eff: &Effects<Inputs<ResponderLocalIn>>,
+    ) -> Option<ResponderAction> {
+        if !self.awaiting_insert {
+            return None;
+        }
+        self.awaiting_insert = false;
+        self.cancel_inflight_timeout(eff).await;
+        for result in &results {
+            log_insert_result(result);
+        }
+        let mempool = MempoolEffects::<MempoolState>::new(eff.clone());
+        let (ack, req, blocking) = self.request_tx_ids(&mempool).await;
+        let action = ResponderAction::SendRequestTxIds { ack, req, blocking };
+        self.schedule_inflight_timeout(&action, eff).await;
+        Some(action)
     }
 
     /// Check:
@@ -722,6 +798,11 @@ where
             return None;
         }
         self.inflight_timeout_id = None;
+        if self.awaiting_insert {
+            self.awaiting_insert = false;
+            error!(protocols::tx_submission::responder::MEMPOOL_TIMEOUT);
+            return Some(ResponderAction::Error(MempoolBatchInsertFailedTimedout));
+        }
         match proto {
             State::TxIdsNonBlocking => Some(ResponderAction::Error(TxIdsTimeout)),
             State::Txs if self.has_inflight() => Some(ResponderAction::Error(TxFetchTimeout)),
@@ -744,18 +825,17 @@ where
         if !arm {
             return;
         }
+        self.arm_timeout(self.params.inflight_fetch_timeout.as_duration(), eff).await;
+    }
+
+    async fn arm_timeout(&mut self, after: std::time::Duration, eff: &Effects<Inputs<ResponderLocalIn>>) {
         assert!(
             self.inflight_timeout_id.is_none(),
-            "schedule_inflight_timeout called with a still-armed timer; the reply handler should have cancelled it"
+            "arm_timeout called with a still-armed timer; the reply handler should have cancelled it"
         );
         self.timeout_generation = self.timeout_generation.wrapping_add(1);
         let generation = self.timeout_generation;
-        let id = eff
-            .schedule_after(
-                Inputs::Local(ResponderLocalIn::InflightTimeout { generation }),
-                self.params.inflight_fetch_timeout.as_duration(),
-            )
-            .await;
+        let id = eff.schedule_after(Inputs::Local(ResponderLocalIn::InflightTimeout { generation }), after).await;
         self.inflight_timeout_id = Some(id);
     }
 
@@ -948,6 +1028,7 @@ mod tests {
         StageGraph,
         simulation::{Blocked, Externals, Run, SimulationBuilder, SimulationRunning, TimeAdvance},
         stage_ref::StageStateRef,
+        trace_buffer::{TraceBuffer, TraceEntry},
     };
     use tokio::runtime::Runtime;
 
@@ -956,6 +1037,7 @@ mod tests {
         mux::{HandlerMessage, MuxMessage, Sent},
         tx_submission::{
             DEFAULT_FETCH_BATCH_BYTES, DEFAULT_MAX_OUTSTANDING_TX_IDS, EraTaggedTx, assert_actions_eq,
+            ingress::{EarlyTxObserver, ResourceTxIngress, TxIngress},
             tests::create_transactions,
         },
     };
@@ -1352,11 +1434,27 @@ mod tests {
     }
 
     fn timeout_harness(rt: &Runtime) -> TimeoutHarness {
-        let mut network = SimulationBuilder::default();
+        build_harness(rt, test_params(), TxOrigin::Local, None, true, Arc::default())
+    }
+
+    /// A responder wired to a stub muxer and a stub mempool stage. The mempool stage records the ids of each
+    /// `InsertBatch` in `batches` and, when `mempool_answers`, accepts every transaction.
+    fn build_harness(
+        rt: &Runtime,
+        params: ResponderParams,
+        origin: TxOrigin,
+        ingress: Option<ResourceTxIngress>,
+        mempool_answers: bool,
+        batches: Arc<Mutex<Vec<Vec<TransactionId>>>>,
+    ) -> TimeoutHarness {
+        let mut network = SimulationBuilder::default().with_trace_buffer(TraceBuffer::new_shared(10_000, 100_000_000));
         network.resources().put::<ResourceMempool<Transaction>>(Arc::new(InMemoryMempool::default()));
         network
             .resources()
             .put::<amaru_ouroboros::PeerTrackingResource>(Arc::new(crate::peer_tracking::InMemoryPeerTracking::new()));
+        if let Some(ingress) = ingress {
+            network.resources().put::<ResourceTxIngress>(ingress);
+        }
 
         let muxer = network.stage("muxer", async |state: (), msg: MuxMessage, eff| {
             match msg {
@@ -1372,18 +1470,25 @@ mod tests {
         });
         let muxer = network.wire_up(muxer, ());
 
-        let mempool = network.stage("mempool", async |state: (), msg: MempoolMsg, eff| {
-            match msg {
-                MempoolMsg::InsertBatch { txs, caller, .. } => {
-                    let results = txs.iter().map(|tx| TxInsertResult::accepted(tx.tx_id(), MempoolSeqNo(0))).collect();
-                    eff.send(&caller, results).await;
+        let mempool = network.stage("mempool", move |state: (), msg: MempoolMsg, eff: Effects<MempoolMsg>| {
+            let batches = batches.clone();
+            async move {
+                match msg {
+                    MempoolMsg::InsertBatch { txs, caller, .. } => {
+                        batches.lock().unwrap().push(txs.iter().map(|tx| tx.tx_id()).collect());
+                        if mempool_answers {
+                            let results =
+                                txs.iter().map(|tx| TxInsertResult::accepted(tx.tx_id(), MempoolSeqNo(0))).collect();
+                            eff.send(&caller, results).await;
+                        }
+                    }
+                    MempoolMsg::SubscribeCapacity { .. } => {}
+                    MempoolMsg::WaitForAtLeast { .. } | MempoolMsg::Insert { .. } | MempoolMsg::NewTip(_) => {
+                        panic!("unexpected mempool message: {msg:?}")
+                    }
                 }
-                MempoolMsg::SubscribeCapacity { .. } => {}
-                MempoolMsg::WaitForAtLeast { .. } | MempoolMsg::Insert { .. } | MempoolMsg::NewTip(_) => {
-                    panic!("unexpected mempool message: {msg:?}")
-                }
+                state
             }
-            state
         });
         let mempool = network.wire_up(mempool, ());
 
@@ -1391,14 +1496,188 @@ mod tests {
             Peer::for_test(3006),
             ConnectionId::initial(),
             muxer.clone().without_state(),
-            test_params(),
-            TxOrigin::Local,
+            params,
+            origin,
             mempool.clone().without_state(),
             Arc::new(EraHistory::default()),
         );
         let tx_sub = network.stage("tx_sub", super::responder());
         let tx_sub = network.wire_up(tx_sub, (proto, stage_state));
         TimeoutHarness { running: network.run(rt.handle()), tx_sub }
+    }
+
+    fn recording_observer() -> (EarlyTxObserver, Arc<Mutex<Vec<EarlyTx>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let observer: EarlyTxObserver = Arc::new(move |tx: EarlyTx| {
+            sink.lock().unwrap().push(tx);
+            true
+        });
+        (observer, seen)
+    }
+
+    /// The suspend effects recorded so far, as compact JSON, in order.
+    fn suspended_effects(h: &TimeoutHarness) -> Vec<String> {
+        h.running
+            .trace_buffer()
+            .lock()
+            .iter_entries()
+            .filter_map(|(_, entry)| match entry {
+                TraceEntry::Suspend(effect) => Some(effect.to_json().to_string()),
+                TraceEntry::Resume { .. }
+                | TraceEntry::Clock(_)
+                | TraceEntry::Input { .. }
+                | TraceEntry::State { .. }
+                | TraceEntry::Terminated { .. }
+                | TraceEntry::InvalidBytes(..) => None,
+            })
+            .collect()
+    }
+
+    fn position(effects: &[String], predicate: impl Fn(&str) -> bool) -> Option<usize> {
+        effects.iter().position(|effect| predicate(effect))
+    }
+
+    fn is_message_to_mempool(effect: &str, kind: &str) -> bool {
+        effect.contains(&format!(r#""type":"{kind}""#)) && effect.contains(r#""to":"mempool"#)
+    }
+
+    fn is_external(effect: &str, type_name: &str) -> bool {
+        effect.contains(r#""type":"external""#) && effect.contains(type_name)
+    }
+
+    fn remote_origin() -> TxOrigin {
+        TxOrigin::Remote(Peer::for_test(3005))
+    }
+
+    fn hooks_params() -> ResponderParams {
+        test_params().with_ingress_hooks(true)
+    }
+
+    #[test]
+    fn with_ingress_hooks_the_early_observer_runs_once_the_batch_is_queued() {
+        let rt = Runtime::new().unwrap();
+        let (observer, seen) = recording_observer();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let ingress = Arc::new(TxIngress::new(Some(observer)));
+        let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), true, batches.clone());
+        let txs = create_transactions(2);
+
+        feed(&mut h, Message::Init);
+        pump_without_advancing(&mut h);
+        feed(&mut h, reply_tx_ids_msg(&txs, &[0, 1]));
+        pump_without_advancing(&mut h);
+        feed(&mut h, reply_txs_msg(&txs, &[0, 1]));
+        pump_without_advancing(&mut h);
+
+        assert_eq!(*batches.lock().unwrap(), vec![vec![txs[0].tx_id(), txs[1].tx_id()]]);
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.iter().map(|tx| tx.tx_id).collect::<Vec<_>>(), vec![txs[0].tx_id(), txs[1].tx_id()]);
+        assert_eq!(seen[0].bytes.as_ref(), txs[0].as_bytes());
+        assert_eq!(seen[0].peer, Peer::for_test(3005));
+
+        let effects = suspended_effects(&h);
+        let queued = position(&effects, |e| is_message_to_mempool(e, "send")).expect("the batch is sent");
+        let released = position(&effects, |e| is_external(e, "ReleaseEarlyTxsEffect")).expect("the observer runs");
+        assert!(queued < released, "the observer must run only once the batch is in the mempool mailbox");
+        assert!(position(&effects, |e| is_message_to_mempool(e, "call")).is_none());
+
+        let (proto, responder) = h.running.get_state(&h.tx_sub).expect("responder still running");
+        assert_eq!(*proto, State::TxIdsBlocking, "the insert results lead to the next RequestTxIds");
+        assert!(!responder.awaiting_insert);
+        assert!(responder.inflight_timeout_id.is_none(), "a blocking RequestTxIds arms no timer");
+    }
+
+    #[test]
+    fn with_ingress_hooks_a_re_offered_body_is_observed_once() {
+        let rt = Runtime::new().unwrap();
+        let (observer, seen) = recording_observer();
+        let ingress = Arc::new(TxIngress::new(Some(observer)));
+        let mut first =
+            build_harness(&rt, hooks_params(), remote_origin(), Some(ingress.clone()), true, Arc::default());
+        let mut second = build_harness(
+            &rt,
+            hooks_params(),
+            TxOrigin::Remote(Peer::for_test(3007)),
+            Some(ingress),
+            true,
+            Arc::default(),
+        );
+        let txs = create_transactions(1);
+        for h in [&mut first, &mut second] {
+            feed(h, Message::Init);
+            pump_without_advancing(h);
+            feed(h, reply_tx_ids_msg(&txs, &[0]));
+            pump_without_advancing(h);
+            feed(h, reply_txs_msg(&txs, &[0]));
+            pump_without_advancing(h);
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].peer, Peer::for_test(3005));
+    }
+
+    #[test]
+    fn with_ingress_hooks_an_unanswered_batch_terminates_after_the_insert_timeout() {
+        let rt = Runtime::new().unwrap();
+        let ingress = Arc::new(TxIngress::new(None));
+        let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), false, Arc::default());
+        let txs = create_transactions(1);
+        init_and_request_txs(&mut h, &txs);
+
+        feed(&mut h, reply_txs_msg(&txs, &[0]));
+        pump_without_advancing(&mut h).assert_sleeping();
+        let (proto, responder) = h.running.get_state(&h.tx_sub).expect("responder awaits the mempool");
+        assert_eq!(*proto, State::Idle);
+        assert!(responder.awaiting_insert);
+        assert!(responder.inflight_timeout_id.is_some(), "the insert timeout is armed");
+
+        h.running.run(Run::skip_and_resolve()).assert_terminated("tx_sub");
+    }
+
+    #[test]
+    fn with_ingress_hooks_capacity_callbacks_wait_for_the_insert_results() {
+        let rt = Runtime::new().unwrap();
+        let ingress = Arc::new(TxIngress::new(None));
+        let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), false, Arc::default());
+        let txs = create_transactions(1);
+        init_and_request_txs(&mut h, &txs);
+        feed(&mut h, reply_txs_msg(&txs, &[0]));
+        pump_without_advancing(&mut h);
+
+        h.running.enqueue_msg(&h.tx_sub, [Inputs::Local(ResponderLocalIn::CapacityAvailable)]);
+        pump_without_advancing(&mut h);
+
+        let (proto, responder) = h.running.get_state(&h.tx_sub).expect("responder awaits the mempool");
+        assert_eq!(*proto, State::Idle, "no request may be sent while the batch is unanswered");
+        assert!(responder.awaiting_insert);
+    }
+
+    #[test]
+    fn without_ingress_hooks_the_responder_never_consults_them() {
+        let rt = Runtime::new().unwrap();
+        let (observer, seen) = recording_observer();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let ingress = Arc::new(TxIngress::new(Some(observer)));
+        let mut h = build_harness(&rt, test_params(), remote_origin(), Some(ingress), true, batches.clone());
+        let txs = create_transactions(2);
+
+        feed(&mut h, Message::Init);
+        pump_without_advancing(&mut h);
+        feed(&mut h, reply_tx_ids_msg(&txs, &[0, 1]));
+        pump_without_advancing(&mut h);
+        feed(&mut h, reply_txs_msg(&txs, &[0, 1]));
+        pump_without_advancing(&mut h);
+
+        assert_eq!(*batches.lock().unwrap(), vec![vec![txs[0].tx_id(), txs[1].tx_id()]]);
+        assert!(seen.lock().unwrap().is_empty());
+        let effects = suspended_effects(&h);
+        assert!(position(&effects, |e| is_message_to_mempool(e, "call")).is_some(), "upstream calls the mempool");
+        assert!(position(&effects, |e| is_message_to_mempool(e, "send")).is_none());
+        assert!(position(&effects, |e| is_external(e, "ingress")).is_none());
+        let (proto, responder) = h.running.get_state(&h.tx_sub).expect("responder still running");
+        assert_eq!(*proto, State::TxIdsBlocking);
+        assert!(!responder.awaiting_insert);
     }
 
     fn network_input(msg: Message) -> Inputs<ResponderLocalIn> {

@@ -104,8 +104,10 @@ pub fn build_stage_graph(
 
     // Candidate sources + peer-mix are installed only on Performance construction
     // (`register_resources` → `with_peer_sources`).
+    let tx_submission_params = config.tx_submission_responder_params;
+    let ingress_hooks = tx_submission_params.ingress_hooks || config.mempool_early.is_some();
     let manager_config = ManagerConfig::default()
-        .with_tx_submission_params(config.tx_submission_responder_params)
+        .with_tx_submission_params(tx_submission_params.with_ingress_hooks(ingress_hooks))
         .with_blockfetch_pipeline_n(config.blockfetch_pipeline_n)
         .with_max_inbound(config.target_downstream_peers)
         .with_share_request_delays(config.share_request_initial_delay, config.share_request_interval)

@@ -26,6 +26,7 @@ use amaru_consensus::performance::PeerMix;
 use amaru_kernel::{EraHistory, GlobalParameters, NetworkName};
 use amaru_ledger::LedgerObservers;
 use amaru_metrics::Meter;
+use amaru_protocols::tx_submission::ingress::EarlyTxObserver;
 use amaru_stores::rocksdb::RocksDbConfig;
 use anyhow::Context;
 use tokio::runtime::Handle;
@@ -66,6 +67,7 @@ pub struct NodeBuilder {
     global_parameters: Option<GlobalParameters>,
     observers: LedgerObservers,
     mempool_filter: Option<MempoolFilter>,
+    mempool_early: Option<EarlyTxObserver>,
     meter: Option<Arc<Meter>>,
 }
 
@@ -94,6 +96,7 @@ impl NodeBuilder {
             global_parameters: network.as_global_parameters().cloned(),
             observers: LedgerObservers::default(),
             mempool_filter: None,
+            mempool_early: None,
             meter: None,
         })
     }
@@ -199,6 +202,13 @@ impl NodeBuilder {
         self
     }
 
+    /// Observe transaction bodies received from remote peers before they are validated.
+    /// See [`Config::mempool_early`].
+    pub fn mempool_early(mut self, observer: EarlyTxObserver) -> Self {
+        self.mempool_early = Some(observer);
+        self
+    }
+
     /// Metrics sink (OpenTelemetry / local observer). Defaults to an empty [`Meter`].
     pub fn meter(mut self, meter: Arc<Meter>) -> Self {
         self.meter = Some(meter);
@@ -254,6 +264,7 @@ impl NodeBuilder {
             submit_api_address: self.submit_api_address,
             observers: self.observers,
             mempool_filter: self.mempool_filter,
+            mempool_early: self.mempool_early,
             meter: self.meter,
             ..Config::default()
         };

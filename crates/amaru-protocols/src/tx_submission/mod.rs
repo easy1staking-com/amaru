@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub mod ingress;
 mod initiator;
 mod responder;
 
@@ -48,10 +49,14 @@ pub fn register_deserializers<MempoolState>() -> amaru_pure_stage::DeserializerG
 where
     MempoolState: SerializableMempoolState,
 {
-    vec![initiator::register_deserializers::<MempoolState>(), responder::register_deserializers::<MempoolState>()]
-        .into_iter()
-        .flatten()
-        .collect()
+    vec![
+        initiator::register_deserializers::<MempoolState>(),
+        responder::register_deserializers::<MempoolState>(),
+        ingress::register_deserializers(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 pub fn spec<R: RoleT>() -> crate::protocol::ProtoSpec<State, Message, R>

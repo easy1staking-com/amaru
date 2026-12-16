@@ -44,6 +44,7 @@ use amaru_ouroboros_traits::Mempool;
 use amaru_protocols::{
     manager::ManagerMessage,
     store_effects::{ResourceHeaderStore, ResourceParameters},
+    tx_submission::ingress::{ResourceTxIngress, TxIngress},
 };
 use amaru_pure_stage::{
     BoxFuture, Name, StageGraph, StageGraphRunning,
@@ -572,6 +573,9 @@ fn register_resources(
     let mempool = Arc::new(mempool);
     mempool.set_tip(ledger_tip);
     stage_graph.resources().put::<ResourceMempool<Transaction, VolatileFragment>>(mempool.clone());
+    if config.mempool_early.is_some() {
+        stage_graph.resources().put::<ResourceTxIngress>(Arc::new(TxIngress::new(config.mempool_early.clone())));
+    }
 
     stage_graph.resources().put::<ResourceConsensusParameters>(consensus_parameters);
     stage_graph.resources().put::<ResourceEraHistory>(era_history);

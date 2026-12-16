@@ -29,7 +29,7 @@ use amaru_ouroboros::{
     ConnectionId, MempoolInsertResult, MempoolMsg, MempoolSeqNo, RemoteProtocol, TxInsertResult, TxOrigin,
     TxRejectReason,
 };
-use amaru_pure_stage::{DeserializerGuards, Effects, ScheduleId, StageRef, TrySend, Void};
+use amaru_pure_stage::{CallAdmission, DeserializerGuards, Effects, ScheduleId, StageRef, TrySend, Void};
 
 use crate::{
     mempool_effects::{AsyncMempool, MempoolEffects, SerializableMempoolState},
@@ -722,21 +722,35 @@ where
             return Ok(None);
         }
 
-        let Some(results) = eff
-            .call(&self.mempool_stage, self.params.mempool_insert_timeout.as_duration(), move |caller| {
+        let admission = eff
+            .call_with_admission(&self.mempool_stage, self.params.mempool_insert_timeout.as_duration(), move |caller| {
                 MempoolMsg::InsertBatch { txs: admitted, origin, caller }
             })
-            .await
-        else {
-            error!(protocols::tx_submission::responder::MEMPOOL_TIMEOUT);
-            return terminate(MempoolBatchInsertFailedTimedout);
-        };
-        self.release_early_txs(early, eff).await;
-        self.record_filtered(&refused, eff).await;
-        for result in &results {
-            log_insert_result(result);
+            .await;
+        match admission {
+            CallAdmission::Reply(results) => {
+                self.release_early_txs(early, eff).await;
+                self.record_filtered(&refused, eff).await;
+                for result in &results {
+                    log_insert_result(result);
+                }
+                Ok(Some(self.next_tx_ids_request(eff).await))
+            }
+            // Admitted, then the deadline passed: the batch stays queued and will be validated, and other peers
+            // will not fetch these bodies again, so observe them now (they are queued, ordering holds).
+            CallAdmission::TimedOut(_) => {
+                self.release_early_txs(early, eff).await;
+                self.record_filtered(&refused, eff).await;
+                error!(protocols::tx_submission::responder::MEMPOOL_TIMEOUT);
+                terminate(MempoolBatchInsertFailedTimedout)
+            }
+            // Never admitted: nothing reaches the mempool, and the ids stay free for another peer's copy.
+            CallAdmission::NotAdmitted(_) => {
+                self.record_filtered(&refused, eff).await;
+                error!(protocols::tx_submission::responder::MEMPOOL_TIMEOUT);
+                terminate(MempoolBatchInsertFailedTimedout)
+            }
         }
-        Ok(Some(self.next_tx_ids_request(eff).await))
     }
 
     async fn next_tx_ids_request(&mut self, eff: &Effects<Inputs<ResponderLocalIn>>) -> ResponderAction {
@@ -1697,8 +1711,18 @@ mod tests {
         observer: EarlyTxObserver,
         batches: Arc<Mutex<Vec<Vec<TransactionId>>>>,
     ) -> TimeoutHarness {
+        full_mailbox_harness_answering(rt, params, observer, batches, true)
+    }
+
+    fn full_mailbox_harness_answering(
+        rt: &Runtime,
+        params: ResponderParams,
+        observer: EarlyTxObserver,
+        batches: Arc<Mutex<Vec<Vec<TransactionId>>>>,
+        answers: bool,
+    ) -> TimeoutHarness {
         let ingress = Arc::new(TxIngress::new(None, Some(observer)));
-        let stub = MempoolStub { answers: true, mailbox: 1 };
+        let stub = MempoolStub { answers, mailbox: 1 };
         build_harness_with(rt, params, remote_origin(), Some(ingress), stub, batches)
     }
 
@@ -1746,6 +1770,35 @@ mod tests {
 
         h.running.run(Run::skip_and_resolve()).assert_terminated("tx_sub");
         assert!(seen.lock().unwrap().is_empty(), "a batch that never reached the mempool is not observed");
+    }
+
+    #[test]
+    fn with_ingress_hooks_a_fallback_batch_admitted_then_timed_out_is_still_observed() {
+        let rt = Runtime::new().unwrap();
+        let (observer, seen) = recording_observer();
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        // The slot frees after one second, within the deadline; the stub never answers.
+        let params = hooks_params().with_mempool_insert_timeout(
+            amaru_kernel::NonZeroDuration::try_new(std::time::Duration::from_millis(1500)).unwrap(),
+        );
+        let mut h = full_mailbox_harness_answering(&rt, params, observer, batches.clone(), false);
+        let txs = create_transactions(1);
+        init_and_request_txs(&mut h, &txs);
+
+        fill_mempool_mailbox(&mut h);
+        feed(&mut h, reply_txs_msg(&txs, &[0]));
+
+        h.running.run(Run::skip_and_resolve()).assert_terminated("tx_sub");
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "a queued batch is observed even though its answer came too late");
+        }
+        // The batch stays queued after the responder is gone, and the mempool stage handles it.
+        h.running.run(Run::skip_and_resolve());
+        assert_eq!(*batches.lock().unwrap(), vec![vec![txs[0].tx_id()]]);
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "a queued batch is observed even though its answer came too late");
+        assert_eq!(seen[0].tx_id, txs[0].tx_id());
     }
 
     #[test]

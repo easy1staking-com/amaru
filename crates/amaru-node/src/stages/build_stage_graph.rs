@@ -34,6 +34,7 @@ use amaru_ouroboros::MempoolMsg;
 use amaru_protocols::{
     manager,
     manager::{Manager, ManagerConfig, ManagerMessage, inbound_hard_limit},
+    tx_submission::ResponderParams,
 };
 use amaru_pure_stage::{DEFAULT_MAILBOX_SIZE, StageGraph, StageRef};
 
@@ -75,6 +76,14 @@ fn peer_mailbox_size(upstream: usize, downstream: usize, static_peers: usize) ->
     DEFAULT_MAILBOX_SIZE.saturating_add(upstream).saturating_add(downstream).saturating_add(static_peers)
 }
 
+/// The tx-submission responder parameters: the configured ones, with the ingress hooks switched on when the
+/// embedder installed a mempool filter or an early observer. Without either they are left untouched.
+fn tx_submission_params(config: &Config) -> ResponderParams {
+    let params = config.tx_submission_responder_params;
+    let ingress_hooks = params.ingress_hooks || config.mempool_filter.is_some() || config.mempool_early.is_some();
+    params.with_ingress_hooks(ingress_hooks)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_stage_graph(
     config: &Config,
@@ -104,11 +113,8 @@ pub fn build_stage_graph(
 
     // Candidate sources + peer-mix are installed only on Performance construction
     // (`register_resources` → `with_peer_sources`).
-    let tx_submission_params = config.tx_submission_responder_params;
-    let ingress_hooks =
-        tx_submission_params.ingress_hooks || config.mempool_filter.is_some() || config.mempool_early.is_some();
     let manager_config = ManagerConfig::default()
-        .with_tx_submission_params(tx_submission_params.with_ingress_hooks(ingress_hooks))
+        .with_tx_submission_params(tx_submission_params(config))
         .with_blockfetch_pipeline_n(config.blockfetch_pipeline_n)
         .with_max_inbound(config.target_downstream_peers)
         .with_share_request_delays(config.share_request_initial_delay, config.share_request_interval)
@@ -288,9 +294,36 @@ impl NodeStages {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use amaru_pure_stage::DEFAULT_MAILBOX_SIZE;
 
-    use super::peer_mailbox_size;
+    use super::{peer_mailbox_size, tx_submission_params};
+    use crate::stages::config::Config;
+
+    #[test]
+    fn without_embedder_hooks_the_tx_submission_params_are_untouched() {
+        let config = Config::default();
+        assert!(config.mempool_filter.is_none() && config.mempool_early.is_none());
+        assert_eq!(tx_submission_params(&config), config.tx_submission_responder_params);
+        assert!(!tx_submission_params(&config).ingress_hooks);
+    }
+
+    #[test]
+    fn a_mempool_filter_or_an_early_observer_switches_the_ingress_hooks_on() {
+        let admit_all = |_: amaru_kernel::TransactionRef<'_>| true;
+        let filtered = Config { mempool_filter: Some(Arc::new(admit_all)), ..Config::default() };
+        assert!(tx_submission_params(&filtered).ingress_hooks);
+
+        let take_all = |_: amaru_protocols::tx_submission::ingress::EarlyTx| true;
+        let observed = Config { mempool_early: Some(Arc::new(take_all)), ..Config::default() };
+        assert!(tx_submission_params(&observed).ingress_hooks);
+        assert_eq!(
+            tx_submission_params(&observed).with_ingress_hooks(false),
+            observed.tx_submission_responder_params,
+            "nothing else changes"
+        );
+    }
 
     #[test]
     fn peer_mailbox_holds_one_message_per_allowed_peer() {

@@ -29,7 +29,11 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    sync::{Arc, Mutex, MutexGuard},
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -45,6 +49,11 @@ use bytes::Bytes;
 use crate::metrics_effects::ResourceMeter;
 
 /// A transaction body the moment this node first received it from a remote peer, before any validation.
+///
+/// Observation is keyed by transaction id, which covers the body but not the witnesses: copies that differ
+/// only in their witnesses share one notification. The copy observed is the first one handed over, which may
+/// be one whose witnesses were stripped or altered and that then fails validation, while a valid copy
+/// delivered later by another peer is not observed again.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EarlyTx {
     pub tx_id: TransactionId,
@@ -54,6 +63,10 @@ pub struct EarlyTx {
     pub peer: Peer,
     /// Wall-clock time at which the responder took the body off the wire.
     pub received_at: SystemTime,
+    /// `false` when the embedder's filter refused the transaction. A refused transaction is never validated
+    /// nor stored, so a local child spending its outputs is rejected for unknown inputs, and the mempool keeps
+    /// that rejection of the child's exact bytes until the next tip. Chain only on admitted transactions.
+    pub admitted: bool,
 }
 
 /// An embedder's observer of [`EarlyTx`]: it returns `true` when it took the transaction and `false` when it
@@ -62,11 +75,16 @@ pub struct EarlyTx {
 /// It runs on the tx-submission responder, so it must never block: the expected implementation is a
 /// `try_send` into a bounded channel. A slow observer loses transactions (each is offered once per node and
 /// never again), and every `false` is counted in the `amaru_metrics_txEarlyPeekNum_int{outcome="dropped"}`
-/// metric.
+/// metric. A panic counts as a drop and is counted in `amaru_metrics_txIngressHookPanicNum_int{hook}`.
 pub type EarlyTxObserver = Arc<dyn Fn(EarlyTx) -> bool + Send + Sync>;
 
 /// An embedder's predicate over a transaction received from a remote peer: `true` admits it. It runs before
-/// validation, on the tx-submission responder, so it must be pure and fast (no I/O, no blocking).
+/// validation, on the tx-submission responder, so it must be pure and fast (no I/O, no blocking). A panic
+/// admits the transaction and is counted in `amaru_metrics_txIngressHookPanicNum_int{hook="filter"}`.
+///
+/// A refusal is remembered by transaction id, which does not cover the witnesses: every copy of the body,
+/// whatever its witnesses, is then refused for [`REFUSED_TX_IDS_TTL`]. Keep the predicate a function of the
+/// body (and of what witnesses cannot change) so that this is the intended outcome.
 pub type IngressFilter = Arc<dyn Fn(&WithOriginalBytes<Transaction>) -> bool + Send + Sync>;
 
 pub type ResourceTxIngress = Arc<TxIngress>;
@@ -87,6 +105,8 @@ pub struct TxIngress {
     observer: Option<EarlyTxObserver>,
     observed: Mutex<RecentTxIds>,
     refused: Mutex<RefusedTxIds>,
+    filter_panics: AtomicU64,
+    observer_panics: AtomicU64,
 }
 
 /// The outcome of [`TxIngress::screen`].
@@ -96,7 +116,7 @@ pub struct Screened {
     pub admitted: Vec<WithOriginalBytes<Transaction>>,
     /// Ids the filter refused; they are now remembered as refused.
     pub refused: Vec<TransactionId>,
-    /// Bodies to hand to the observer once `admitted` is queued.
+    /// Bodies to hand to [`TxIngress::release`] once `admitted` is queued (refused ones too, flagged).
     pub early: Vec<EarlyTx>,
 }
 
@@ -107,12 +127,16 @@ impl TxIngress {
             observer,
             observed: Mutex::new(RecentTxIds::new(OBSERVED_TX_IDS_CAPACITY)),
             refused: Mutex::new(RefusedTxIds::new(REFUSED_TX_IDS_CAPACITY, REFUSED_TX_IDS_TTL)),
+            filter_panics: AtomicU64::new(0),
+            observer_panics: AtomicU64::new(0),
         }
     }
 
-    /// Split bodies received from `origin` into those to validate and those the filter refuses, and claim the
-    /// observer's single notification for each transaction not observed before. Refused bodies are observed
-    /// too: the observer sees what peers send, the filter decides what this node validates and relays.
+    /// Split bodies received from `origin` into those to validate and those the filter refuses, and prepare an
+    /// [`EarlyTx`] of each for the observer. Refused bodies are observed too (with `admitted: false`): the
+    /// observer sees what peers send, the filter decides what this node validates and relays. Nothing is
+    /// claimed here: [`release`](Self::release) takes the single notification per id, so a body whose batch
+    /// never reaches the mempool stage leaves the id free for another peer's copy.
     ///
     /// Bodies from [`TxOrigin::Local`] are admitted as they are and never observed.
     pub fn screen(
@@ -125,25 +149,22 @@ impl TxIngress {
         let TxOrigin::Remote(peer) = origin else {
             return Screened { admitted: txs, refused: Vec::new(), early: Vec::new() };
         };
-        let mut early = Vec::new();
-        if self.observer.is_some() {
-            let mut observed = lock(&self.observed);
-            for tx in &txs {
-                let tx_id = tx.tx_id();
-                if observed.claim(tx_id) {
-                    early.push(EarlyTx {
-                        tx_id,
-                        bytes: Bytes::copy_from_slice(tx.as_bytes()),
-                        peer: *peer,
-                        received_at,
-                    });
-                }
-            }
-        }
-        let Some(filter) = &self.filter else {
-            return Screened { admitted: txs, refused: Vec::new(), early };
+        let (admitted, refused): (Vec<_>, Vec<_>) = match &self.filter {
+            Some(filter) => txs.into_iter().partition(|tx| self.admits(filter, tx)),
+            None => (txs, Vec::new()),
         };
-        let (admitted, refused): (Vec<_>, Vec<_>) = txs.into_iter().partition(|tx| filter(tx));
+        let early = if self.observer.is_some() {
+            let as_early = |tx: &WithOriginalBytes<Transaction>, admitted: bool| EarlyTx {
+                tx_id: tx.tx_id(),
+                bytes: Bytes::copy_from_slice(tx.as_bytes()),
+                peer: *peer,
+                received_at,
+                admitted,
+            };
+            admitted.iter().map(|tx| as_early(tx, true)).chain(refused.iter().map(|tx| as_early(tx, false))).collect()
+        } else {
+            Vec::new()
+        };
         let refused: Vec<TransactionId> = refused.iter().map(|tx| tx.tx_id()).collect();
         if !refused.is_empty() {
             let mut cache = lock(&self.refused);
@@ -154,21 +175,42 @@ impl TxIngress {
         Screened { admitted, refused, early }
     }
 
-    /// Hand each transaction to the observer. Returns how many it took and how many it dropped.
+    /// A filter panic admits the transaction.
+    fn admits(&self, filter: &IngressFilter, tx: &WithOriginalBytes<Transaction>) -> bool {
+        catch_unwind(AssertUnwindSafe(|| filter(tx))).unwrap_or_else(|_| {
+            self.filter_panics.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+    }
+
+    /// Hand each transaction not observed before to the observer, claiming its single notification. Returns
+    /// how many the observer took and how many it dropped (a panic is a drop).
     pub fn release(&self, early: Vec<EarlyTx>) -> (u64, u64) {
         let Some(observer) = &self.observer else {
             return (0, 0);
         };
+        let fresh: Vec<EarlyTx> = {
+            let mut observed = lock(&self.observed);
+            early.into_iter().filter(|tx| observed.claim(tx.tx_id)).collect()
+        };
         let mut delivered = 0;
         let mut dropped = 0;
-        for tx in early {
-            if observer(tx) {
-                delivered += 1;
-            } else {
-                dropped += 1;
+        for tx in fresh {
+            match catch_unwind(AssertUnwindSafe(|| observer(tx))) {
+                Ok(true) => delivered += 1,
+                Ok(false) => dropped += 1,
+                Err(_) => {
+                    self.observer_panics.fetch_add(1, Ordering::Relaxed);
+                    dropped += 1;
+                }
             }
         }
         (delivered, dropped)
+    }
+
+    /// Panics of the filter and of the observer since the last call.
+    pub fn take_panics(&self) -> (u64, u64) {
+        (self.filter_panics.swap(0, Ordering::Relaxed), self.observer_panics.swap(0, Ordering::Relaxed))
     }
 
     /// The ids among `tx_ids` that the filter refused recently: they need not be fetched again.
@@ -273,6 +315,13 @@ fn record_ingress_metrics(resources: &Resources, metrics: TxIngressMetrics) {
     }
 }
 
+fn record_panics(resources: &Resources, ingress: &TxIngress) {
+    let (filter_panics, observer_panics) = ingress.take_panics();
+    if filter_panics > 0 || observer_panics > 0 {
+        record_ingress_metrics(resources, TxIngressMetrics { filter_panics, observer_panics, ..Default::default() });
+    }
+}
+
 // EXTERNAL EFFECTS DEFINITIONS
 
 /// [`TxIngress::screen`] on the bodies of one `ReplyTxs`. Without a [`ResourceTxIngress`] every body is
@@ -296,7 +345,11 @@ impl ExternalEffectAPI for ScreenTxsEffect {
         let ingress = resources.get::<ResourceTxIngress>().ok().map(|ingress| ingress.clone());
         let Self { txs, origin } = *self;
         let screened = match ingress {
-            Some(ingress) => ingress.screen(txs, &origin, SystemTime::now(), Instant::now()),
+            Some(ingress) => {
+                let screened = ingress.screen(txs, &origin, SystemTime::now(), Instant::now());
+                record_panics(&resources, &ingress);
+                screened
+            }
             None => Screened { admitted: txs, refused: Vec::new(), early: Vec::new() },
         };
         Box::pin(std::future::ready(Box::new(screened) as Box<dyn SendData>))
@@ -319,12 +372,15 @@ impl ExternalEffectAPI for ReleaseEarlyTxsEffect {
     type Response = ();
 
     fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
-        if let Ok(ingress) = resources.get::<ResourceTxIngress>() {
+        // Clone the handle out: the observer must not run under the resource registry's lock.
+        let ingress = resources.get::<ResourceTxIngress>().ok().map(|ingress| ingress.clone());
+        if let Some(ingress) = ingress {
             let (early_delivered, early_dropped) = ingress.release(self.early);
             record_ingress_metrics(
                 &resources,
-                TxIngressMetrics { early_delivered, early_dropped, refused_offers_skipped: 0 },
+                TxIngressMetrics { early_delivered, early_dropped, ..Default::default() },
             );
+            record_panics(&resources, &ingress);
         }
         Box::pin(std::future::ready(Box::new(()) as Box<dyn SendData>))
     }
@@ -353,7 +409,7 @@ impl ExternalEffectAPI for RefusedAmongEffect {
         if !refused.is_empty() {
             record_ingress_metrics(
                 &resources,
-                TxIngressMetrics { early_delivered: 0, early_dropped: 0, refused_offers_skipped: refused.len() as u64 },
+                TxIngressMetrics { refused_offers_skipped: refused.len() as u64, ..Default::default() },
             );
         }
         self.wrap_sync(refused)
@@ -399,13 +455,15 @@ mod tests {
         assert!(first.refused.is_empty());
         assert_eq!(first.early.len(), 2);
         assert_eq!(again.admitted, txs);
-        assert!(again.early.is_empty(), "a re-offer from another peer must not be observed again");
         assert_eq!(ingress.release(first.early), (2, 0));
+        assert_eq!(ingress.release(again.early), (0, 0), "a re-offer from another peer must not be observed again");
         let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].tx_id, txs[0].tx_id());
         assert_eq!(seen[0].bytes.as_ref(), txs[0].as_bytes());
         assert_eq!(seen[0].peer, Peer::for_test(3005));
         assert_eq!(seen[0].received_at, at);
+        assert!(seen[0].admitted);
     }
 
     #[test]
@@ -434,7 +492,35 @@ mod tests {
         let screened = ingress.screen(txs.clone(), &remote(), SystemTime::now(), Instant::now());
         assert_eq!(screened.admitted, vec![txs[0].clone()]);
         assert_eq!(screened.refused, vec![txs[1].tx_id()]);
-        assert_eq!(screened.early.iter().map(|tx| tx.tx_id).collect::<Vec<_>>(), vec![txs[0].tx_id(), txs[1].tx_id()]);
+        let flagged: Vec<_> = screened.early.iter().map(|tx| (tx.tx_id, tx.admitted)).collect();
+        assert_eq!(flagged, vec![(txs[0].tx_id(), true), (txs[1].tx_id(), false)]);
+    }
+
+    #[test]
+    fn an_unreleased_body_leaves_its_id_free_for_another_peer() {
+        let txs = create_transactions(1);
+        let (observer, seen) = recording_observer(true);
+        let ingress = TxIngress::new(None, Some(observer));
+        // The first responder screened the body but never released it (e.g. it was aborted while queueing).
+        let _abandoned = ingress.screen(txs.clone(), &remote(), SystemTime::now(), Instant::now());
+        let other = ingress.screen(txs, &TxOrigin::Remote(Peer::for_test(3006)), SystemTime::now(), Instant::now());
+        assert_eq!(ingress.release(other.early), (1, 0));
+        assert_eq!(seen.lock().unwrap()[0].peer, Peer::for_test(3006));
+    }
+
+    #[test]
+    fn a_panicking_filter_admits_and_a_panicking_observer_drops_and_both_are_counted() {
+        let txs = create_transactions(2);
+        let ingress = TxIngress::new(
+            Some(Arc::new(|_: &WithOriginalBytes<Transaction>| panic!("filter bug"))),
+            Some(Arc::new(|_: EarlyTx| panic!("observer bug"))),
+        );
+        let screened = ingress.screen(txs.clone(), &remote(), SystemTime::now(), Instant::now());
+        assert_eq!(screened.admitted, txs);
+        assert!(screened.refused.is_empty());
+        assert_eq!(ingress.release(screened.early), (0, 2));
+        assert_eq!(ingress.take_panics(), (2, 2));
+        assert_eq!(ingress.take_panics(), (0, 0));
     }
 
     #[test]

@@ -1615,6 +1615,7 @@ mod tests {
         assert_eq!(seen.iter().map(|tx| tx.tx_id).collect::<Vec<_>>(), vec![txs[0].tx_id(), txs[1].tx_id()]);
         assert_eq!(seen[0].bytes.as_ref(), txs[0].as_bytes());
         assert_eq!(seen[0].peer, Peer::for_test(3005));
+        assert!(seen.iter().all(|tx| tx.admitted));
 
         let effects = suspended_effects(&h);
         let queued = position(&effects, |e| is_message_to_mempool(e, "send")).expect("the batch is sent");
@@ -1742,7 +1743,8 @@ mod tests {
         let rt = Runtime::new().unwrap();
         let txs = create_transactions(2);
         let batches = Arc::new(Mutex::new(Vec::new()));
-        let ingress = Arc::new(TxIngress::new(Some(refusing(vec![txs[0].tx_id(), txs[1].tx_id()])), None));
+        let (observer, seen) = recording_observer();
+        let ingress = Arc::new(TxIngress::new(Some(refusing(vec![txs[0].tx_id(), txs[1].tx_id()])), Some(observer)));
         let mut h = build_harness(&rt, hooks_params(), remote_origin(), Some(ingress), true, batches.clone());
 
         feed(&mut h, Message::Init);
@@ -1754,6 +1756,8 @@ mod tests {
         h.running.run(Run::skip_and_resolve());
 
         assert!(batches.lock().unwrap().is_empty());
+        let seen: Vec<_> = seen.lock().unwrap().iter().map(|tx| (tx.tx_id, tx.admitted)).collect();
+        assert_eq!(seen, vec![(txs[0].tx_id(), false), (txs[1].tx_id(), false)], "refused bodies are observed");
         let (proto, responder) = h.running.get_state(&h.tx_sub).expect("responder still running");
         assert_eq!(*proto, State::TxIdsBlocking);
         assert!(!responder.awaiting_insert);

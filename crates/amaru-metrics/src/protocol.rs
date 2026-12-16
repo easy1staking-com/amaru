@@ -104,7 +104,7 @@ pub struct TipBlockMetrics {
 }
 
 /// What the embedder's hooks over transaction bodies received from remote peers did, since the last report.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TxIngressMetrics {
     /// Early transactions the embedder's observer took.
     pub early_delivered: u64,
@@ -112,6 +112,10 @@ pub struct TxIngressMetrics {
     pub early_dropped: u64,
     /// Offers of transactions the embedder's filter recently refused, acknowledged without fetching the body.
     pub refused_offers_skipped: u64,
+    /// Panics of the embedder's filter (each admitted the transaction).
+    pub filter_panics: u64,
+    /// Panics of the embedder's early observer (each counted as a drop).
+    pub observer_panics: u64,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -249,6 +253,7 @@ impl MetricRecorder for TxIngressMetrics {
     fn record_to_meter(&self, meter: &Meter) {
         static EARLY_PEEKS: OnceLock<Counter<u64>> = OnceLock::new();
         static REFUSED_OFFERS_SKIPPED: OnceLock<Counter<u64>> = OnceLock::new();
+        static HOOK_PANICS: OnceLock<Counter<u64>> = OnceLock::new();
 
         let Some(meter) = meter.get() else {
             return;
@@ -270,6 +275,14 @@ impl MetricRecorder for TxIngressMetrics {
                 .build()
         });
 
+        let hook_panics = HOOK_PANICS.get_or_init(|| {
+            meter
+                .u64_counter("amaru_metrics_txIngressHookPanicNum_int")
+                .with_description("panics of the embedder's ingress hooks, labelled by hook (filter or observer)")
+                .with_unit("int")
+                .build()
+        });
+
         if self.early_delivered > 0 {
             early_peeks.add(self.early_delivered, &[KeyValue::new("outcome", "delivered")]);
         }
@@ -278,6 +291,12 @@ impl MetricRecorder for TxIngressMetrics {
         }
         if self.refused_offers_skipped > 0 {
             refused_offers_skipped.add(self.refused_offers_skipped, &[]);
+        }
+        if self.filter_panics > 0 {
+            hook_panics.add(self.filter_panics, &[KeyValue::new("hook", "filter")]);
+        }
+        if self.observer_panics > 0 {
+            hook_panics.add(self.observer_panics, &[KeyValue::new("hook", "observer")]);
         }
     }
 }

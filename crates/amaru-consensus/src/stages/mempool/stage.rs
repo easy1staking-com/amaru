@@ -61,6 +61,13 @@ use crate::{
 /// - `SubscribeCapacity { caller }`: register `caller` for a one-shot notification
 ///   when `NewTip` frees some pool capacity.
 ///
+/// Ordering: messages are handled one at a time, in mailbox order, and local submissions
+/// (`MempoolServices::submit`) share the mailbox with the tx-submission responders' batches. A local
+/// transaction spending an output of a remote one that is still queued or being validated is therefore
+/// validated after the remote batch has been handled, against a mempool holding the parent, as long as it
+/// was enqueued after that batch. The responder's early observer (`Config::mempool_early`) only runs once
+/// the batch is in this mailbox, which guarantees it for children built from an early body.
+///
 pub async fn stage(state: MempoolStageState, msg: MempoolMsg, eff: Effects<MempoolMsg>) -> MempoolStageState {
     let mempool = MempoolEffects::<VolatileFragment>::new(eff.clone());
     let ledger = Ledger::new(eff.clone());

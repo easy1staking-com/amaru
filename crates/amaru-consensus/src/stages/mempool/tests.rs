@@ -37,8 +37,8 @@ use crate::stages::{
         MempoolStageState,
         stage::{InvalidTxsCache, tx_digest},
         test_setup::{
-            TestPrep, create_transaction, setup, te_insert, te_iter, te_mempool_state, te_record_metrics, te_send,
-            te_validate_tx, te_volatile_tip,
+            TestPrep, create_transaction, setup, setup_with_mailbox, te_insert, te_iter, te_mempool_state,
+            te_record_metrics, te_send, te_validate_tx, te_volatile_tip,
         },
     },
     test_utils::{assert_trace_no_clock, te_input, te_state},
@@ -123,6 +123,94 @@ fn accepted_transaction_state_is_passed_to_the_next_validation() {
         mempool.read().iter().map(|entry| entry.tx.tx_id()).collect::<Vec<_>>(),
         vec![first.tx_id(), second.tx_id()]
     );
+}
+
+/// A local child of a remote transaction still waiting in the mailbox is validated once the parent is in the
+/// mempool: the stage handles its mailbox in order, one message at a time, and local submissions share that
+/// mailbox with the remote batches. (An embedder that learns of the parent early, from the responder's
+/// early observer, is only told once the parent's batch is in the mailbox, so its child always lands behind.)
+#[test]
+fn a_local_child_queued_behind_its_remote_parent_sees_the_parent() {
+    let parent = create_transaction(0);
+    let child = create_transaction(1);
+    let mempool =
+        Arc::new(InMemoryMempool::<WithOriginalBytes<Transaction>, VolatileFragment>::new(Default::default()));
+    let prep = parent_and_child_prep(&parent, &child, mempool.clone());
+
+    let (_running, _guards, _logs) = setup_with_mailbox(
+        &prep,
+        [
+            MempoolMsg::InsertBatch {
+                txs: vec![parent.clone()],
+                origin: TxOrigin::Remote(amaru_kernel::Peer::for_test(3005)),
+                caller: StageRef::named_for_tests("responder"),
+            },
+            MempoolMsg::Insert {
+                tx: Box::new(child.clone()),
+                origin: TxOrigin::Local,
+                caller: StageRef::named_for_tests("bot"),
+            },
+        ],
+    );
+
+    assert_eq!(
+        mempool.read().iter().map(|entry| entry.tx.tx_id()).collect::<Vec<_>>(),
+        vec![parent.tx_id(), child.tx_id()]
+    );
+}
+
+/// The control for the test above: the same child, queued ahead of its parent, is rejected.
+#[test]
+fn a_local_child_queued_ahead_of_its_remote_parent_is_rejected() {
+    let parent = create_transaction(0);
+    let child = create_transaction(1);
+    let mempool =
+        Arc::new(InMemoryMempool::<WithOriginalBytes<Transaction>, VolatileFragment>::new(Default::default()));
+    let prep = parent_and_child_prep(&parent, &child, mempool.clone());
+
+    let (_running, _guards, _logs) = setup_with_mailbox(
+        &prep,
+        [
+            MempoolMsg::Insert {
+                tx: Box::new(child.clone()),
+                origin: TxOrigin::Local,
+                caller: StageRef::named_for_tests("bot"),
+            },
+            MempoolMsg::InsertBatch {
+                txs: vec![parent.clone()],
+                origin: TxOrigin::Remote(amaru_kernel::Peer::for_test(3005)),
+                caller: StageRef::named_for_tests("responder"),
+            },
+        ],
+    );
+
+    assert_eq!(mempool.read().iter().map(|entry| entry.tx.tx_id()).collect::<Vec<_>>(), vec![parent.tx_id()]);
+}
+
+/// A validator under which `child` spends an output of `parent`: it is valid only on top of `parent`'s
+/// fragment.
+fn parent_and_child_prep(
+    parent: &WithOriginalBytes<Transaction>,
+    child: &WithOriginalBytes<Transaction>,
+    mempool: Arc<InMemoryMempool<WithOriginalBytes<Transaction>, VolatileFragment>>,
+) -> TestPrep {
+    let (parent_id, child_id) = (parent.tx_id(), child.tx_id());
+    TestPrep {
+        msg: MempoolMsg::NewTip(amaru_kernel::Point::Origin),
+        rt: crate::stages::test_utils::test_runtime(),
+        mempool,
+        validator: Arc::new(move |tx: Transaction, fragments: Arc<Vec<VolatileFragment>>| {
+            let id = tx.tx_id();
+            if id == parent_id {
+                Ok(VolatileFragment { fees: 7, ..Default::default() })
+            } else if id == child_id && fragments.iter().any(|fragment| fragment.fees == 7) {
+                Ok(VolatileFragment::default())
+            } else {
+                Err(anyhow::anyhow!("unknown input").into())
+            }
+        }),
+        chain_store: Arc::new(InMemoryChainStore::default()),
+    }
 }
 
 #[test]

@@ -69,6 +69,14 @@ pub fn register_guards() -> DeserializerGuards {
 }
 
 pub fn setup(prep: &TestPrep) -> (SimulationRunning, DeserializerGuards, Logs) {
+    setup_with_mailbox(prep, [prep.msg.clone()])
+}
+
+/// [`setup`] with several messages already waiting, in order, in the mempool stage's mailbox.
+pub fn setup_with_mailbox(
+    prep: &TestPrep,
+    mailbox: impl IntoIterator<Item = MempoolMsg>,
+) -> (SimulationRunning, DeserializerGuards, Logs) {
     let logs = install_test_log_capture(BufferWriter::new());
 
     let guards = register_guards();
@@ -88,7 +96,7 @@ pub fn setup(prep: &TestPrep) -> (SimulationRunning, DeserializerGuards, Logs) {
 
     let mempool = network.stage("mempool", stage);
     let mempool = network.wire_up(mempool, MempoolStageState::default());
-    network.preload(&mempool, [prep.msg.clone()]).unwrap();
+    network.preload(&mempool, mailbox).unwrap();
 
     let mut running = network.run(prep.rt.handle());
     running.run(Run::skip_and_resolve());

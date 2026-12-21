@@ -48,10 +48,7 @@ use amaru_kernel::{Block, Credential, Epoch, IsHeader, Lovelace, Point, Protocol
 
 /// UTxO delta carried by a tip block event (produced + consumed).
 pub use crate::state::volatile::UtxoDiff;
-use crate::{
-    state::volatile::{AnchoredVolatileFragment, VolatileFragment},
-    summary::stake_distribution::StakeSummary,
-};
+use crate::{state::volatile::AnchoredVolatileFragment, summary::stake_distribution::StakeSummary};
 
 /// A block that was successfully applied to the ledger tip.
 ///
@@ -86,13 +83,13 @@ impl<'a> AdoptedBlock<'a> {
     pub fn from_block(
         epoch: Epoch,
         block: &'a Block,
-        fragment: &'a VolatileFragment,
+        utxo: &'a UtxoDiff,
         protocol_parameters: Option<&'a ProtocolParameters>,
         reward_balances: Option<&'a BTreeMap<Credential, Lovelace>>,
     ) -> Self {
         let block_height = block.header.block_height().into_u64();
         let point = block.point();
-        Self { point, epoch, block_height, block, utxo: &fragment.utxo, protocol_parameters, reward_balances }
+        Self { point, epoch, block_height, block, utxo, protocol_parameters, reward_balances }
     }
 
     /// Transactions in block order (bodies, witnesses, validity, aux data) — all borrowed.
@@ -159,48 +156,26 @@ pub type LedgerStateSnapshot = StakeSummary;
 /// need and hand them to another task.
 #[derive(Clone, Default)]
 pub struct LedgerObservers {
-    /// Unified tip block lifecycle (adopt + undo). Prefer this for reorg-safe indexes.
-    pub on_block: Option<Arc<dyn Fn(LedgerBlockEvent<'_>) + Send + Sync>>,
-    /// Invoked when a full stake summary is computed, before only the slim distribution is kept.
-    pub on_ledger_snapshot: Option<Arc<dyn Fn(&LedgerStateSnapshot) + Send + Sync>>,
-    /// amaru-bot fork: the accounts whose reward balance every adopted block reports
-    /// ([`AdoptedBlock::reward_balances`]).
-    pub reward_accounts: Arc<BTreeSet<Credential>>,
+    block_observer: BlockObserver,
+    snapshot_observer: SnapshotObserver,
 }
 
-impl LedgerObservers {
-    pub fn new() -> Self {
-        Self::default()
+#[derive(Clone, Default)]
+pub struct BlockObserver {
+    /// Unified tip block lifecycle (adopt + undo). Prefer this for reorg-safe indexes.
+    on_block: Option<Arc<dyn Fn(LedgerBlockEvent<'_>) + Send + Sync>>,
+    /// amaru-bot fork: the accounts whose reward balance every adopted block reports
+    /// ([`AdoptedBlock::reward_balances`]).
+    reward_accounts: Arc<BTreeSet<Credential>>,
+}
+
+impl BlockObserver {
+    pub(crate) fn take(&mut self) -> Option<Arc<dyn Fn(LedgerBlockEvent<'_>) + Send + Sync>> {
+        self.on_block.take()
     }
 
-    /// Install a unified block lifecycle handler (adopt and undo).
-    pub fn on_block(mut self, handler: impl Fn(LedgerBlockEvent<'_>) + Send + Sync + 'static) -> Self {
-        self.on_block = Some(Arc::new(handler));
-        self
-    }
-
-    /// Convenience: handle only successful adopts (ignores undos).
-    ///
-    /// Prefer [`Self::on_block`] when maintaining external UTxO indexes across fork switches.
-    pub fn on_adopted_block(mut self, handler: impl Fn(AdoptedBlock<'_>) + Send + Sync + 'static) -> Self {
-        self.on_block = Some(Arc::new(move |event| {
-            if let LedgerBlockEvent::Adopted(block) = event {
-                handler(block);
-            }
-        }));
-        self
-    }
-
-    /// amaru-bot fork: report the reward balance of these accounts with every adopted block
-    /// ([`AdoptedBlock::reward_balances`]). A handful of account reads per block.
-    pub fn watch_reward_accounts(mut self, accounts: impl IntoIterator<Item = Credential>) -> Self {
-        self.reward_accounts = Arc::new(accounts.into_iter().collect());
-        self
-    }
-
-    pub fn on_ledger_snapshot(mut self, handler: impl Fn(&LedgerStateSnapshot) + Send + Sync + 'static) -> Self {
-        self.on_ledger_snapshot = Some(Arc::new(handler));
-        self
+    pub(crate) fn put(&mut self, callback: Option<Arc<dyn Fn(LedgerBlockEvent<'_>) + Send + Sync>>) {
+        self.on_block = callback;
     }
 
     pub(crate) fn notify_adopted(&self, adopted: AdoptedBlock<'_>) {
@@ -215,7 +190,69 @@ impl LedgerObservers {
         }
     }
 
-    pub(crate) fn wants_block_events(&self) -> bool {
+    pub(crate) fn wants_events(&self) -> bool {
         self.on_block.is_some()
+    }
+
+    /// amaru-bot fork: the accounts watched with [`LedgerObservers::watch_reward_accounts`].
+    pub(crate) fn reward_accounts(&self) -> &BTreeSet<Credential> {
+        &self.reward_accounts
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct SnapshotObserver {
+    /// Invoked when a full stake summary is computed, before only the slim distribution is kept.
+    on_ledger_snapshot: Option<Arc<dyn Fn(&LedgerStateSnapshot) + Send + Sync>>,
+}
+
+impl SnapshotObserver {
+    pub(crate) fn notify(&self, summary: &StakeSummary) {
+        if let Some(cb) = &self.on_ledger_snapshot {
+            cb(summary);
+        }
+    }
+}
+
+impl LedgerObservers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn block_observer(&self) -> BlockObserver {
+        self.block_observer.clone()
+    }
+
+    pub fn snapshot_observer(&self) -> SnapshotObserver {
+        self.snapshot_observer.clone()
+    }
+
+    /// Install a unified block lifecycle handler (adopt and undo).
+    pub fn on_block(mut self, handler: impl Fn(LedgerBlockEvent<'_>) + Send + Sync + 'static) -> Self {
+        self.block_observer.on_block = Some(Arc::new(handler));
+        self
+    }
+
+    /// Convenience: handle only successful adopts (ignores undos).
+    ///
+    /// Prefer [`Self::on_block`] when maintaining external UTxO indexes across fork switches.
+    pub fn on_adopted_block(self, handler: impl Fn(AdoptedBlock<'_>) + Send + Sync + 'static) -> Self {
+        self.on_block(move |event| {
+            if let LedgerBlockEvent::Adopted(block) = event {
+                handler(block);
+            }
+        })
+    }
+
+    /// amaru-bot fork: report the reward balance of these accounts with every adopted block
+    /// ([`AdoptedBlock::reward_balances`]). A handful of account reads per block.
+    pub fn watch_reward_accounts(mut self, accounts: impl IntoIterator<Item = Credential>) -> Self {
+        self.block_observer.reward_accounts = Arc::new(accounts.into_iter().collect());
+        self
+    }
+
+    pub fn on_ledger_snapshot(mut self, handler: impl Fn(&LedgerStateSnapshot) + Send + Sync + 'static) -> Self {
+        self.snapshot_observer = SnapshotObserver { on_ledger_snapshot: Some(Arc::new(handler)) };
+        self
     }
 }

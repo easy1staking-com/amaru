@@ -70,7 +70,7 @@ impl<MempoolState> Connection<MempoolState> {
         era_history: Arc<EraHistory>,
         mempool_stage: StageRef<MempoolMsg>,
         manager: StageRef<ManagerMessage>,
-        listen_port: Option<u16>,
+        listen_addr: Option<std::net::SocketAddr>,
     ) -> Self {
         Self {
             params: Params {
@@ -84,7 +84,7 @@ impl<MempoolState> Connection<MempoolState> {
                 era_history,
                 mempool_stage,
                 manager,
-                listen_port,
+                listen_addr,
                 mempool_state: std::marker::PhantomData,
             },
             state: State::Initial,
@@ -104,9 +104,9 @@ struct Params<MempoolState = ()> {
     era_history: Arc<EraHistory>,
     mempool_stage: StageRef<MempoolMsg>,
     manager: StageRef<ManagerMessage>,
-    /// Listen port to advertise. The bearer's local IP is read from the socket.
+    /// Bound listener address: its port is advertised, the bearer's local IP is read from the socket.
     /// `None` when this node is not listening.
-    listen_port: Option<u16>,
+    listen_addr: Option<std::net::SocketAddr>,
     mempool_state: std::marker::PhantomData<fn() -> MempoolState>,
 }
 
@@ -658,16 +658,26 @@ where
 /// Address to put in a share reply for this bearer: the connected socket's IP and the listen port.
 ///
 /// The socket port is ephemeral on an outbound bearer, so it is not used. An unspecified
-/// address (a wildcard bind that never became a concrete source) is not shared. No listener
-/// means this node has nothing to advertise.
+/// address (a wildcard bind that never became a concrete source) is not shared, nor is an IP of
+/// the other address family than the listener's (e.g. the IPv6 source of an outbound bearer while
+/// listening on `0.0.0.0`), since nothing listens there. No listener means this node has nothing to
+/// advertise.
 async fn own_share_address<MempoolState>(
     params: &Params<MempoolState>,
     eff: &Effects<ConnectionMessage>,
 ) -> Option<std::net::SocketAddr> {
-    let port = params.listen_port?;
+    let listen = params.listen_addr?;
     let local = Network::new(eff).local_addr(params.conn_id).await.ok()?;
-    let ip = local.ip();
-    if ip.is_unspecified() { None } else { Some(std::net::SocketAddr::new(ip, port)) }
+    share_address(local, listen)
+}
+
+fn share_address(local: std::net::SocketAddr, listen: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
+    // An IPv4-mapped source belongs to a dual-stack `[::]` listener, which serves it; advertise it as IPv4.
+    if local.ip().is_unspecified() || local.is_ipv4() != listen.is_ipv4() {
+        None
+    } else {
+        Some(std::net::SocketAddr::new(local.ip().to_canonical(), listen.port()))
+    }
 }
 
 async fn converge_use<MempoolState>(
@@ -752,6 +762,7 @@ where
     match child {
         ChildId::ChainSync => {
             s.chainsync_initiator = None;
+            notify_chainsync_terminated(params, eff).await;
             mux::install_done_trap(
                 &s.muxer,
                 PROTO_N2N_CHAIN_SYNC.erase(),
@@ -957,6 +968,22 @@ mod tests {
 
     use super::*;
     use crate::protocol_messages::version_data::PeerSharing;
+
+    #[test]
+    fn share_address_only_advertises_the_listener_family() {
+        let addr = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let v4_listen = addr("0.0.0.0:3001");
+        let v6_listen = addr("[::]:3001");
+        // The bearer's source IP with the listen port, not the bearer's own port.
+        assert_eq!(share_address(addr("203.0.113.7:40000"), v4_listen), Some(addr("203.0.113.7:3001")));
+        assert_eq!(share_address(addr("[2001:db8::7]:40000"), v6_listen), Some(addr("[2001:db8::7]:3001")));
+        // Nothing listens on an IP of the other family.
+        assert_eq!(share_address(addr("[2001:db8::7]:40000"), v4_listen), None);
+        assert_eq!(share_address(addr("203.0.113.7:40000"), v6_listen), None);
+        assert_eq!(share_address(addr("0.0.0.0:40000"), v4_listen), None);
+        // An IPv4 client of a dual-stack listener is advertised as IPv4.
+        assert_eq!(share_address(addr("[::ffff:203.0.113.7]:40000"), v6_listen), Some(addr("203.0.113.7:3001")));
+    }
 
     #[test]
     fn test_fetch_blocks_in_initial_state_reschedules() {
@@ -1231,6 +1258,49 @@ mod tests {
         tracking.local_uses().into_iter().map(|(_, _, local_use, _)| local_use).collect()
     }
 
+    #[test]
+    fn demotion_to_maintenance_reports_the_end_of_chainsync() {
+        let mut network = SimulationBuilder::default();
+        network.resources().put::<amaru_ouroboros::PeerTrackingResource>(std::sync::Arc::new(
+            crate::peer_tracking::InMemoryPeerTracking::new(),
+        ));
+        let (pipeline, mut sent) = network.output::<ChainSyncInitiatorMsg>("pipeline", 10);
+
+        let mut demoted = established_connection(Role::Initiator, false);
+        demoted.params.pipeline = pipeline;
+        let State::Established(established) = &mut demoted.state else {
+            panic!("expected an established connection");
+        };
+        established.desired_use = MiniProtocolUse::Diffusion;
+        established.actual_use = MiniProtocolUse::Diffusion;
+        established.chainsync_initiator = Some(StageRef::blackhole());
+        let (peer, conn_id) = (demoted.params.peer, demoted.params.conn_id);
+
+        let connection = network.stage("connection", stage);
+        let connection = network.wire_up(connection, demoted);
+        network
+            .preload(
+                &connection,
+                [
+                    ConnectionMessage::SetLocalUse(MiniProtocolUse::Maintenance),
+                    ConnectionMessage::ChildDied(ChildId::ChainSync),
+                ],
+            )
+            .unwrap();
+        let rt = Runtime::new().unwrap();
+        let mut running = network.run(rt.handle());
+        running.run(Run::skip_wakeups());
+
+        let state = running.get_state(&connection).expect("a demoted connection stays open");
+        let State::Established(established) = &state.state else {
+            panic!("connection left the established state");
+        };
+        assert_eq!(established.actual_use, MiniProtocolUse::Maintenance);
+
+        let sent: Vec<_> = sent.drain().map(|msg| (msg.peer, msg.conn_id, msg.msg)).collect();
+        assert_eq!(sent, vec![(peer, conn_id, InitiatorResult::Terminated)]);
+    }
+
     fn promote(role: Role, advertisable: bool, desired: MiniProtocolUse) -> Established {
         let mut network = SimulationBuilder::default();
         network.resources().put::<amaru_ouroboros::PeerTrackingResource>(std::sync::Arc::new(
@@ -1280,7 +1350,7 @@ mod tests {
                 era_history: Arc::new(PREPROD_ERA_HISTORY.clone()),
                 mempool_stage: StageRef::blackhole(),
                 manager: StageRef::blackhole(),
-                listen_port: None,
+                listen_addr: None,
                 mempool_state: std::marker::PhantomData,
             },
             state: State::Established(Established {
@@ -1321,7 +1391,7 @@ mod tests {
                 era_history: Arc::new(PREPROD_ERA_HISTORY.clone()),
                 mempool_stage: StageRef::blackhole(),
                 manager: StageRef::blackhole(),
-                listen_port: None,
+                listen_addr: None,
                 mempool_state: std::marker::PhantomData,
             },
             state,

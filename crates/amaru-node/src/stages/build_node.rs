@@ -24,8 +24,7 @@ use amaru_consensus::{
     performance::{BlockDelayWindow, Performance},
 };
 use amaru_kernel::{
-    ConsensusParameters, EraHistory, GlobalParameters, HeaderHash, IsHeader, PeerCandidate, Point, Transaction,
-    cbor::WithOriginalBytes,
+    ConsensusParameters, EraHistory, GlobalParameters, HeaderHash, IsHeader, MempoolTransaction, PeerCandidate, Point,
 };
 use amaru_ledger::{
     observers::LedgerObservers,
@@ -35,10 +34,11 @@ use amaru_ledger::{
 };
 use amaru_mempool::{InMemoryMempool, MempoolConfig};
 use amaru_metrics::Meter;
-use amaru_network::{connection::TokioConnections, resolve::init_resolver};
+use amaru_network::{connection::TokioConnections, resolve::SystemResolver};
 use amaru_observability::warn;
 use amaru_ouroboros::{
-    BaseReadChainStore, ChainStore, ConnectionsResource, ResourceMempool, StoreError as ChainStoreError,
+    BaseReadChainStore, ChainStore, ConnectionsResource, ResolverResource, ResourceMempool,
+    StoreError as ChainStoreError,
 };
 use amaru_ouroboros_traits::Mempool;
 use amaru_protocols::{
@@ -249,18 +249,20 @@ fn launch_node(config: Config, runtime: &Handle) -> Result<NodeRunning, NodeStar
     let listen_address = config
         .listen_address()
         .map_err(|error| NodeStartError::InvalidConfiguration { reason: format!("{error:#}") })?;
-    init_resolver().map_err(NodeStartError::other)?;
+    let resolver = Arc::new(SystemResolver::from_system().map_err(NodeStartError::other)?);
     let meter = config.meter.clone().unwrap_or_else(|| Arc::new(Meter::default()));
     let trace_buffer = TraceBuffer::new_shared(config.trace_buffer_min_entries, config.trace_buffer_max_size);
     let mut stage_builder = TokioBuilder::default()
         .with_trace_buffer(trace_buffer)
         .with_global_epoch_offset(config.compute_global_clock_offset());
+    stage_builder.resources().put::<ResolverResource>(resolver);
 
     let (node_stages, pool) = build_node(&config, config.global_parameters(), meter, &mut stage_builder)?;
     let lifecycle = stage_builder.resources().take::<NodeLifecycle>()?;
     let sender = stage_builder.input(node_stages.mempool_stage());
     let tokio_running = stage_builder.run(runtime.clone());
-    let (mempool, mempool_guard) = MempoolServices::new(&pool, sender, tokio_running.termination());
+    let (mempool, mempool_guard) =
+        MempoolServices::new(&pool, sender, tokio_running.termination(), Arc::new(config.era_history().clone()));
     Ok(NodeRunning { tokio_running, mempool, mempool_guard, lifecycle, listen_address })
 }
 
@@ -566,14 +568,13 @@ fn register_resources(
     let connections =
         Arc::new(TokioConnections::with_bind_outbound_to_listen_port(65535, config.bind_outbound_to_listen_port));
     stage_graph.resources().put::<ConnectionsResource>(connections.clone());
-    let mempool = Arc::new(InMemoryMempool::<WithOriginalBytes<Transaction>, VolatileFragment>::new(mempool_config));
+    let mempool = Arc::new(InMemoryMempool::<MempoolTransaction, VolatileFragment>::new(mempool_config));
     mempool.set_tip(ledger_tip);
-    stage_graph.resources().put::<ResourceMempool<Transaction, VolatileFragment>>(mempool.clone());
+    stage_graph.resources().put::<ResourceMempool<VolatileFragment>>(mempool.clone());
     if config.mempool_filter.is_some() || config.mempool_early.is_some() {
-        let filter = config
-            .mempool_filter
-            .clone()
-            .map(|filter| Arc::new(move |tx: &WithOriginalBytes<Transaction>| filter(tx.tx_ref())) as IngressFilter);
+        let filter = config.mempool_filter.clone().map(|filter| {
+            Arc::new(move |tx: &MempoolTransaction| filter(tx.transaction().tx_ref())) as IngressFilter
+        });
         let ingress =
             TxIngress::new(filter, config.mempool_early.clone()).with_verdicts(config.mempool_verdict.clone());
         stage_graph.resources().put::<ResourceTxIngress>(Arc::new(ingress));

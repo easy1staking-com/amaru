@@ -39,7 +39,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use amaru_kernel::{Peer, Transaction, TransactionId, cbor::WithOriginalBytes};
+use amaru_kernel::{MempoolTransaction, Peer, TransactionId};
 use amaru_metrics::{
     MetricRecorder, MetricsEvent,
     protocol::{ProtocolMetrics, TxIngressMetrics},
@@ -59,7 +59,9 @@ use crate::metrics_effects::ResourceMeter;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EarlyTx {
     pub tx_id: TransactionId,
-    /// The transaction's CBOR exactly as the peer sent it.
+    /// The transaction's CBOR as the peer sent it, translated to the era of the chain: a body announced under a
+    /// pre-Alonzo era tag gains the `is_valid = true` element; the bytes of its body, witnesses and auxiliary data
+    /// are kept, so the transaction id does not change. A Conway transaction is exactly the peer's bytes.
     pub bytes: Bytes,
     /// The peer that delivered the body.
     pub peer: Peer,
@@ -106,7 +108,7 @@ impl From<bool> for FilterVerdict {
 /// tx-submission responder, so it must be fast (no I/O, no blocking). A panic admits the transaction and is
 /// counted in `amaru_metrics_txIngressHookPanicNum_int{hook="filter"}`. Only
 /// [`FilterVerdict::RefuseRemember`] is remembered.
-pub type IngressFilter = Arc<dyn Fn(&WithOriginalBytes<Transaction>) -> FilterVerdict + Send + Sync>;
+pub type IngressFilter = Arc<dyn Fn(&MempoolTransaction) -> FilterVerdict + Send + Sync>;
 
 /// The outcome of validating a peeked transaction: one per [`EarlyTx`] the observer took (returned `true`
 /// for) with `admitted: true`, once the mempool stage has answered its batch.
@@ -168,7 +170,7 @@ pub struct TxIngress {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Screened {
     /// Bodies to queue for validation, in the order received.
-    pub admitted: Vec<WithOriginalBytes<Transaction>>,
+    pub admitted: Vec<MempoolTransaction>,
     /// Ids the filter refused (those refused with [`FilterVerdict::RefuseRemember`] are now remembered).
     pub refused: Vec<TransactionId>,
     /// Bodies to hand to [`TxIngress::release`] once `admitted` is queued (refused ones too, flagged).
@@ -231,7 +233,7 @@ impl TxIngress {
     /// Bodies from [`TxOrigin::Local`] are admitted as they are and never observed.
     pub fn screen(
         &self,
-        txs: Vec<WithOriginalBytes<Transaction>>,
+        txs: Vec<MempoolTransaction>,
         origin: &TxOrigin,
         received_at: SystemTime,
         now: Instant,
@@ -253,9 +255,9 @@ impl TxIngress {
             }
         }
         let early = if self.observer.is_some() {
-            let as_early = |tx: &WithOriginalBytes<Transaction>, admitted: bool| EarlyTx {
+            let as_early = |tx: &MempoolTransaction, admitted: bool| EarlyTx {
                 tx_id: tx.tx_id(),
-                bytes: Bytes::copy_from_slice(tx.as_bytes()),
+                bytes: Bytes::copy_from_slice(tx.as_ref()),
                 peer: *peer,
                 received_at,
                 admitted,
@@ -275,7 +277,7 @@ impl TxIngress {
     }
 
     /// A filter panic admits the transaction.
-    fn verdict(&self, filter: &IngressFilter, tx: &WithOriginalBytes<Transaction>) -> FilterVerdict {
+    fn verdict(&self, filter: &IngressFilter, tx: &MempoolTransaction) -> FilterVerdict {
         catch_unwind(AssertUnwindSafe(|| filter(tx))).unwrap_or_else(|_| {
             self.filter_panics.fetch_add(1, Ordering::Relaxed);
             FilterVerdict::Admit
@@ -458,12 +460,12 @@ fn record_panics(resources: &Resources, ingress: &TxIngress) {
 /// admitted and none is observed.
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScreenTxsEffect {
-    txs: Vec<WithOriginalBytes<Transaction>>,
+    txs: Vec<MempoolTransaction>,
     origin: TxOrigin,
 }
 
 impl ScreenTxsEffect {
-    pub fn new(txs: Vec<WithOriginalBytes<Transaction>>, origin: TxOrigin) -> Self {
+    pub fn new(txs: Vec<MempoolTransaction>, origin: TxOrigin) -> Self {
         Self { txs, origin }
     }
 }
@@ -604,7 +606,7 @@ mod tests {
 
     fn refusing(tx_id: TransactionId, refusal: FilterVerdict) -> IngressFilter {
         Arc::new(
-            move |tx: &WithOriginalBytes<Transaction>| if tx.tx_id() == tx_id { refusal } else { FilterVerdict::Admit },
+            move |tx: &MempoolTransaction| if tx.tx_id() == tx_id { refusal } else { FilterVerdict::Admit },
         )
     }
 
@@ -638,7 +640,7 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0].tx_id, txs[0].tx_id());
-        assert_eq!(seen[0].bytes.as_ref(), txs[0].as_bytes());
+        assert_eq!(seen[0].bytes.as_ref(), AsRef::<[u8]>::as_ref(&txs[0]));
         assert_eq!(seen[0].peer, Peer::for_test(3005));
         assert_eq!(seen[0].received_at, at);
         assert!(seen[0].admitted);
@@ -658,7 +660,7 @@ mod tests {
         let txs = create_transactions(2);
         let (observer, _) = recording_observer(true);
         let ingress = TxIngress::new(
-            Some(Arc::new(|_: &WithOriginalBytes<Transaction>| FilterVerdict::RefuseRemember)),
+            Some(Arc::new(|_: &MempoolTransaction| FilterVerdict::RefuseRemember)),
             Some(observer),
         );
         let screened = ingress.screen(txs.clone(), &TxOrigin::Local, SystemTime::now(), Instant::now());
@@ -693,7 +695,7 @@ mod tests {
     fn a_panicking_filter_admits_and_a_panicking_observer_drops_and_both_are_counted() {
         let txs = create_transactions(2);
         let ingress = TxIngress::new(
-            Some(Arc::new(|_: &WithOriginalBytes<Transaction>| panic!("filter bug"))),
+            Some(Arc::new(|_: &MempoolTransaction| panic!("filter bug"))),
             Some(Arc::new(|_: EarlyTx| panic!("observer bug"))),
         );
         let screened = ingress.screen(txs.clone(), &remote(), SystemTime::now(), Instant::now());

@@ -32,9 +32,19 @@ use amaru_ouroboros_traits::ForkSwitchOutcome;
 use amaru_stores::rocksdb::RocksDBHistoricalStores;
 use amaru_uplc::arena_pool::ArenaPool;
 
-use crate::{
-    MockStore, empty_block_at, epoch_of, forward_to, make_state_in_epoch_with_snapshots_and_store, point, roll_forward,
-};
+use crate::{MockStore, empty_block_at, epoch_of, forward_to, point, roll_forward};
+
+/// amaru-bot fork tests: a ledger state over `store` whose stable tip is `tip_slot`, with the snapshots of
+/// `snapshot_epochs`. With the most recent snapshot the epoch before the tip's, the ledger is in the tip's epoch.
+pub fn fork_state_in_epoch(
+    store: &MockStore,
+    tip_slot: u64,
+    snapshot_epochs: &[amaru_kernel::Epoch],
+) -> State<MockStore, RocksDBHistoricalStores> {
+    let state = store.make_state_with_tip_and_snapshots(tip_slot, snapshot_epochs);
+    assert_eq!(state.epoch(), epoch_of(tip_slot), "the ledger is in the epoch of its tip");
+    state
+}
 
 const STABLE: Lovelace = 7_000_000;
 const CREDIT: Lovelace = 3_000_000;
@@ -63,7 +73,7 @@ fn watched_state(credits: BTreeMap<Credential, Lovelace>) -> (State<MockStore, R
             accounts::Row { pool: None, deposit: 2_000_000, drep: None, rewards: STABLE },
         )))
         .expect("seeding the account succeeds");
-    let (mut state, _) = make_state_in_epoch_with_snapshots_and_store(epoch, &[epoch - 3, epoch - 2, epoch - 1], store);
+    let mut state = fork_state_in_epoch(&store, first_slot - 1, &[epoch - 3, epoch - 2, epoch - 1]);
     state.credit_rewards(credits);
     let seen: Seen = Arc::default();
     let sink = seen.clone();

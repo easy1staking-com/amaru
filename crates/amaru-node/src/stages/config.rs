@@ -118,9 +118,10 @@ pub struct Config {
 
     /// Optional embedder observer of transaction bodies received from remote peers, called before they
     /// are queued for validation: once per transaction id per node run, with the CBOR as received translated
-    /// to the era of the chain (see `EarlyTx::bytes`), the delivering peer and the receive time. It must not block (a bounded channel's `try_send`); what it
-    /// drops is lost and counted. The observer runs only once the body's batch is in the mempool stage's
-    /// mailbox, so a local submission spending the body's outputs is always validated after it.
+    /// to the era of the chain (see `EarlyTx::bytes`), the delivering peer and the receive time. It must not
+    /// block (a bounded channel's `try_send`); what it drops is lost and counted. The observer runs only once
+    /// the body's batch is in the mempool stage's mailbox, so a local submission spending the body's outputs
+    /// is always validated after it.
     /// Local submissions are never observed.
     pub mempool_early: Option<EarlyTxObserver>,
 

@@ -19,8 +19,13 @@ use std::sync::{Arc, Mutex};
 
 use amaru_kernel::{Epoch, ProtocolParameters};
 use amaru_ledger::observers::{LedgerBlockEvent, LedgerObservers};
+use amaru_ouroboros_traits::ForkSwitchOutcome;
+use amaru_uplc::arena_pool::ArenaPool;
 
-use crate::{MockStore, empty_block_at, epoch_of, forward_to, point, reward_balances::fork_state_in_epoch, roll_forward};
+use crate::{
+    MockStore, StateAcrossEpochBoundary, empty_block_at, epoch_of, forward_to, make_state_across_epoch_boundary, point,
+    reward_balances::fork_state_in_epoch, roll_forward,
+};
 
 #[test]
 fn the_boundary_block_exports_the_new_epochs_parameters() {
@@ -52,6 +57,34 @@ fn the_boundary_block_exports_the_new_epochs_parameters() {
     assert_eq!(Some(after), state.protocol_parameters_for(epoch + 1), "the new epoch's, from the boundary block");
 }
 
+/// On a fork switch that re-crosses the boundary, each re-adopted block exports its own epoch's parameters. The two
+/// epochs' parameters are equal in value here (nothing is enacted), so they are told apart by address: the old epoch's
+/// are the volatile state's own, the new epoch's are those of the pending transition.
+#[test]
+fn a_fork_switch_across_the_boundary_exports_each_epochs_own_parameters() {
+    let StateAcrossEpochBoundary { mut state, boundary_slot, block_before, .. } = make_state_across_epoch_boundary();
+    let epoch = epoch_of(boundary_slot - 1);
+    let seen: Arc<Mutex<Vec<(Epoch, Option<usize>)>>> = Arc::default();
+    let sink = seen.clone();
+    let address = |parameters: &ProtocolParameters| std::ptr::from_ref(parameters).addr();
+    state.set_observers(LedgerObservers::new().on_block(move |event| {
+        if let LedgerBlockEvent::Adopted(b) = event {
+            sink.lock().unwrap().push((b.epoch, b.protocol_parameters.map(address)));
+        }
+    }));
+
+    let fork = vec![empty_block_at(boundary_slot - 1), empty_block_at(boundary_slot + 1)];
+    match state.switch_to_fork(&block_before.point(), fork, &ArenaPool::new(1024, 0)) {
+        Ok(ForkSwitchOutcome::Completed { .. }) => {}
+        other => panic!("expected a completed switch, got: {other:?}"),
+    }
+
+    let old = state.protocol_parameters_for(epoch).map(address);
+    let new = state.protocol_parameters_for(epoch + 1).map(address);
+    assert!(old.is_some() && new.is_some() && old != new, "the transition is still pending");
+    assert_eq!(*seen.lock().unwrap(), vec![(epoch, old), (epoch + 1, new)]);
+}
+
 /// amaru-bot fork: every adopted block reports the watched accounts' reward balances as the next block's validation
 /// resolves them; an unregistered watched credential is absent, and nothing is reported when nothing is watched.
 #[test]
@@ -59,7 +92,6 @@ fn adopted_blocks_report_the_watched_reward_balances() {
     use amaru_kernel::{Credential, Hash, Lovelace};
     use amaru_ledger::store::{Store, columns::accounts};
     use std::collections::BTreeMap;
-
 
     let first_slot = 69_200_000; // inside epoch 163
     let epoch = epoch_of(first_slot);

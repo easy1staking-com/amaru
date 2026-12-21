@@ -41,7 +41,7 @@ use amaru_stores::rocksdb::{RocksDB, RocksDbConfig};
 use parking_lot::Mutex;
 
 use crate::{
-    stages::config::{Config, MaxExtraLedgerSnapshots, StoreType},
+    stages::config::{Config, MaxExtraLedgerSnapshots, MempoolFilter, StoreType},
     tests::{
         Action,
         configuration::NodeType::{NodeUnderTest, UpstreamNode},
@@ -96,6 +96,8 @@ pub struct NodeTestConfig {
     pub era_history_override: Option<EraHistory>,
     /// Forwarded to [`Config::forging_credentials`]. `None` leaves the node a follower.
     pub forging_credentials: Option<Arc<dyn amaru_ouroboros_traits::ForgingCredentials>>,
+    /// Forwarded to [`Config::mempool_filter`].
+    pub mempool_filter: Option<MempoolFilter>,
     /// Keeps a dummy ledger tempdir alive until the last node graph holding it is dropped.
     dummy_ledger: Arc<Mutex<Option<Arc<tempfile::TempDir>>>>,
 }
@@ -130,6 +132,7 @@ impl Debug for NodeTestConfig {
             .field("blockfetch_pipeline_n", &self.blockfetch_pipeline_n)
             .field("share_request_initial_delay", &self.share_request_initial_delay)
             .field("forging_credentials", &self.forging_credentials.is_some())
+            .field("mempool_filter", &self.mempool_filter.is_some())
             .field("global_parameters", &self.global_parameters)
             .field("era_history_override", &self.era_history_override.is_some())
             .finish()
@@ -169,6 +172,7 @@ impl Default for NodeTestConfig {
             blockfetch_pipeline_n: NonZeroU8::MIN,
             share_request_initial_delay: None,
             forging_credentials: None,
+            mempool_filter: None,
             global_parameters: None,
             era_history_override: None,
             dummy_ledger: Arc::new(Mutex::new(None)),
@@ -313,6 +317,11 @@ impl NodeTestConfig {
         self
     }
 
+    pub fn with_mempool_filter(mut self, filter: MempoolFilter) -> Self {
+        self.mempool_filter = Some(filter);
+        self
+    }
+
     /// Add a host (`name:port`) or SRV (`name`) static peer.
     pub fn with_upstream_name(mut self, name: impl Into<String>) -> Self {
         self.upstream_names.push(name.into());
@@ -452,6 +461,7 @@ impl NodeTestConfig {
         }
         config.blockfetch_pipeline_n = self.blockfetch_pipeline_n;
         config.forging_credentials = self.forging_credentials.clone();
+        config.mempool_filter = self.mempool_filter.clone();
         if let Some(delay) = self.share_request_initial_delay {
             config.share_request_initial_delay = delay;
         }

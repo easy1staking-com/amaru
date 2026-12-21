@@ -256,3 +256,23 @@ impl LedgerObservers {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use amaru_kernel::Hash;
+
+    use super::*;
+
+    /// amaru-bot fork: the watched reward accounts survive installing the block handler, before or after it.
+    #[test]
+    fn watched_reward_accounts_survive_the_block_handler_in_either_order() {
+        let account = Credential::ScriptHash(Hash::new([7u8; 28]));
+        let watched_first = LedgerObservers::new().watch_reward_accounts([account]).on_block(|_| {});
+        let handler_first = LedgerObservers::new().on_block(|_| {}).watch_reward_accounts([account]);
+        for observers in [watched_first, handler_first] {
+            let block_observer = observers.block_observer();
+            assert!(block_observer.wants_events());
+            assert_eq!(block_observer.reward_accounts(), &BTreeSet::from([account]));
+        }
+    }
+}

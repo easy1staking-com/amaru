@@ -67,8 +67,8 @@ pub struct AdoptedBlock<'a> {
     /// The protocol parameters in force for this block's epoch, as the volatile ledger state holds them after the
     /// block (and any epoch transition it triggered) was applied: an embedder reads the new epoch's parameters from
     /// its first block, without waiting for the stable store to cross the boundary. `None` when the ledger cannot
-    /// name them for certain (a fork switch's re-adopted block whose epoch the volatile state no longer reaches): no
-    /// guess is exported.
+    /// name them for certain (a fork switch's re-adopted block whose epoch the volatile state no longer reaches, or
+    /// whose epoch's parameters the switch overwrote by flushing the transition out of it): no guess is exported.
     pub protocol_parameters: Option<&'a ProtocolParameters>,
     /// amaru-bot fork: the withdrawable reward balance after this block of every account the embedder watches
     /// ([`LedgerObservers::watch_reward_accounts`]), resolved exactly as the next block's validation resolves it

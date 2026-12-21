@@ -1103,8 +1103,10 @@ impl<S: Store, HS: HistoricalStores + Send + Sync + 'static> State<S, HS> {
             for (block, utxo) in &deferred_blocks {
                 let epoch = self.era_history.unsafe_slot_to_epoch(block.point().slot_or_default());
                 // The parameters of the block's own epoch (a fork switch can re-cross a boundary); none when the
-                // volatile state no longer reaches that epoch: never a guess.
-                let protocol_parameters = self.volatile.protocol_parameters_for(epoch);
+                // volatile state no longer reaches that epoch: never a guess. An earlier epoch's are known only
+                // while the transition out of it is pending: flushing it overwrites them with the new epoch's.
+                let is_known = epoch == self.epoch() || self.volatile.has_pending_epoch_transition();
+                let protocol_parameters = is_known.then(|| self.volatile.protocol_parameters_for(epoch)).flatten();
                 let balances = if Some(block.point()) == tip { rewards.as_ref() } else { None };
                 let adopted =
                     crate::observers::AdoptedBlock::from_block(epoch, block, utxo, protocol_parameters, balances);

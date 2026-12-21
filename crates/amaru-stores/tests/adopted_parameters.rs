@@ -17,7 +17,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use amaru_kernel::{Epoch, ProtocolParameters};
+use amaru_kernel::{Epoch, PREPROD_GLOBAL_PARAMETERS, ProtocolParameters};
 use amaru_ledger::observers::{LedgerBlockEvent, LedgerObservers};
 use amaru_ouroboros_traits::ForkSwitchOutcome;
 use amaru_uplc::arena_pool::ArenaPool;
@@ -83,6 +83,35 @@ fn a_fork_switch_across_the_boundary_exports_each_epochs_own_parameters() {
     let new = state.protocol_parameters_for(epoch + 1).map(address);
     assert!(old.is_some() && new.is_some() && old != new, "the transition is still pending");
     assert_eq!(*seen.lock().unwrap(), vec![(epoch, old), (epoch + 1, new)]);
+}
+
+/// When the fork's tip is late enough in the new epoch for the switch to flush the transition, the old epoch's
+/// parameters are gone by the time its blocks are exported: they carry none, never the new epoch's.
+#[test]
+fn a_fork_switch_that_flushes_the_transition_exports_no_parameters_for_the_old_epoch() {
+    let StateAcrossEpochBoundary { mut state, boundary_slot, block_before, .. } = make_state_across_epoch_boundary();
+    let epoch = epoch_of(boundary_slot - 1);
+    let seen: Arc<Mutex<Vec<(Epoch, Option<usize>)>>> = Arc::default();
+    let sink = seen.clone();
+    let address = |parameters: &ProtocolParameters| std::ptr::from_ref(parameters).addr();
+    state.set_observers(LedgerObservers::new().on_block(move |event| {
+        if let LedgerBlockEvent::Adopted(b) = event {
+            sink.lock().unwrap().push((b.epoch, b.protocol_parameters.map(address)));
+        }
+    }));
+
+    // The last stability window of the new epoch, where a pending transition is flushed.
+    let late = boundary_slot + PREPROD_GLOBAL_PARAMETERS.epoch_length()
+        - u64::from(PREPROD_GLOBAL_PARAMETERS.stability_window());
+    let fork = vec![empty_block_at(boundary_slot - 1), empty_block_at(late)];
+    match state.switch_to_fork(&block_before.point(), fork, &ArenaPool::new(1024, 0)) {
+        Ok(ForkSwitchOutcome::Completed { .. }) => {}
+        other => panic!("expected a completed switch, got: {other:?}"),
+    }
+
+    let new = state.protocol_parameters_for(epoch + 1).map(address);
+    assert!(new.is_some());
+    assert_eq!(*seen.lock().unwrap(), vec![(epoch, None), (epoch + 1, new)]);
 }
 
 /// amaru-bot fork: every adopted block reports the watched accounts' reward balances as the next block's validation

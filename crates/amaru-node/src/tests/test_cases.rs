@@ -60,8 +60,8 @@ fn test_connect_nodes_in_memory() -> anyhow::Result<()> {
 }
 
 /// A transaction refused by the embedder's [`Config::mempool_filter`](crate::Config::mempool_filter) never enters the
-/// node's mempool, while the others offered by the same peer do. The node is assembled by `build_node`, so the filter is
-/// the one installed with its production resources.
+/// node's mempool, while the others offered by the same peer do. The node is assembled by `build_node`, so the filter
+/// is the one installed with its production resources.
 #[test]
 fn the_embedder_mempool_filter_refuses_a_remote_transaction() -> anyhow::Result<()> {
     let root_point = NetworkPoint::Specific(Slot::from(68774400), Hash::new([0u8; 32]));

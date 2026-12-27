@@ -9965,6 +9965,69 @@
         "warn"
       ]
     },
+    "amaru::protocols::tx_submission::responder::REQUEST_TXS": {
+      "type": "object",
+      "properties": {
+        "peer": {
+          "type": "string"
+        },
+        "count": {
+          "type": "integer"
+        },
+        "ids": {
+          "title": "Array_of_Hash<32>",
+          "type": "array",
+          "items": {
+            "description": "hex-encoded hash",
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      },
+      "required": [
+        "peer",
+        "count",
+        "ids"
+      ],
+      "optional": [],
+      "additionalProperties": false,
+      "name": "request_txs",
+      "kind": "event",
+      "target": "amaru::protocols::tx_submission::responder",
+      "description": "Request tx bodies from the peer.",
+      "public": true,
+      "levels": [
+        "debug"
+      ]
+    },
+    "amaru::protocols::tx_submission::responder::SKIP_FETCH": {
+      "type": "object",
+      "properties": {
+        "peer": {
+          "type": "string"
+        },
+        "id": {
+          "title": "Hash<32>",
+          "description": "hex-encoded hash",
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "peer",
+        "id"
+      ],
+      "optional": [],
+      "additionalProperties": false,
+      "name": "skip_fetch",
+      "kind": "event",
+      "target": "amaru::protocols::tx_submission::responder",
+      "description": "An advertised tx is already in our mempool: it will be acknowledged without ever fetching its body.",
+      "public": true,
+      "levels": [
+        "debug"
+      ]
+    },
     "amaru::protocols::tx_submission::responder::UNSOLICITED_TXS": {
       "type": "object",
       "properties": {

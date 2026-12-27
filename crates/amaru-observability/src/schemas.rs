@@ -2973,7 +2973,7 @@ define_schemas! {
                     }
                     /// An advertised tx is already in our mempool: it will be acknowledged
                     /// without ever fetching its body.
-                    event SKIP_FETCH {
+                    public event SKIP_FETCH {
                         levels: debug
                         required peer: %amaru_kernel::Peer
                         required id: amaru_kernel::TransactionId
@@ -2987,7 +2987,7 @@ define_schemas! {
                         required blocking: bool
                     }
                     /// Request tx bodies from the peer.
-                    event REQUEST_TXS {
+                    public event REQUEST_TXS {
                         levels: debug
                         required peer: %amaru_kernel::Peer
                         required count: usize

@@ -3596,6 +3596,8 @@ For information on how to use and filter these traces, see [monitoring/README.md
 | `mempool_timeout` | `event` | error | public | The mempool did not answer an insertion batch before the timeout |  |  |
 | `over_replied` | `event` | warn | public | The peer replied with more transaction ids than were requested | requested, received, max_window |  |
 | `received_tx` | `event` | debug, warn | public | A transaction received from a peer was handed to the mempool. Outcome ∈ {inserted, invalid, mempool_full, duplicate}. | id, outcome | error |
+| `request_txs` | `event` | debug | public | Request tx bodies from the peer. | peer, count, ids |  |
+| `skip_fetch` | `event` | debug | public | An advertised tx is already in our mempool: it will be acknowledged without ever fetching its body. | peer, id |  |
 | `unsolicited_txs` | `event` | warn | public | The peer sent transaction bodies that were never requested | not_requested |  |
 
 <details><summary>event: `over_replied`</summary>
@@ -3615,6 +3617,25 @@ For information on how to use and filter these traces, see [monitoring/README.md
 | `id` | `string` | ✓ |
 | `outcome` | `string` | ✓ |
 | `error` | `string` |  |
+
+</details>
+
+<details><summary>event: `request_txs`</summary>
+
+| field | type | required |
+| --- | --- | --- |
+| `peer` | `string` | ✓ |
+| `count` | `integer` | ✓ |
+| `ids` | `array` | ✓ |
+
+</details>
+
+<details><summary>event: `skip_fetch`</summary>
+
+| field | type | required |
+| --- | --- | --- |
+| `peer` | `string` | ✓ |
+| `id` | `string` | ✓ |
 
 </details>
 
